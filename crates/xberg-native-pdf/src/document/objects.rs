@@ -84,7 +84,7 @@ impl PdfDocument {
         }
         let tail = self
             .source_bytes
-            .as_slice()
+            .as_ref()
             .get(usize::try_from(entry.offset).ok()?..)?;
         let input = &tail[..tail
             .len()
@@ -1026,7 +1026,7 @@ impl PdfDocument {
         // legitimate header line while still bounding the pathological case.
         // ~keep
         const MAX_HEADER_LINE_BYTES: u64 = 64 * 1024; // 64 KB safety limit per header line ~keep
-        let mut cursor = Cursor::new(self.source_bytes.as_slice());
+        let mut cursor = Cursor::new(&self.source_bytes[..]);
         let (header_bytes, full_header) = {
             let reader = &mut cursor;
             reader.seek(SeekFrom::Start(offset))?;
@@ -1206,9 +1206,13 @@ impl PdfDocument {
             });
         }
 
-        // Check if there's content after "obj" on the same line
-        // Some PDFs have "N G obj\n<<..." while others have "N G obj<<..." on one line ~keep
-        let mut data = Vec::new();
+        // The object's bytes are a range of the shared source, sliced rather than copied: the
+        // header line's tail after "obj" (when it holds content) and the body lines up to
+        // "endobj", by the same line rules as before. Only a tail that header continuation lines
+        // separate from the body is gathered into an owned buffer.
+        let source = &self.source_bytes[..];
+        let line_start = offset as usize;
+        let mut tail = None;
 
         if let Some(obj_keyword_pos) = header_bytes.windows(3).position(|w| w == b"obj") {
             let after_obj_pos = obj_keyword_pos + 3;
@@ -1225,7 +1229,7 @@ impl PdfDocument {
             // If there's a newline, skip it (normal case: "N G obj\n")
             // If there's content (like "<<"), include it (malformed case: "N G obj<<...") ~keep
             if content_start < header_bytes.len() && header_bytes[content_start] != b'\n' {
-                data.extend_from_slice(&header_bytes[content_start..]);
+                tail = Some(line_start + content_start);
                 tracing::trace!(target: LOG_TARGET,
                     "Object {} has content after 'obj' on header line ({} bytes)",
                     obj_ref.id,
@@ -1234,54 +1238,69 @@ impl PdfDocument {
             }
         }
 
-        // Body, read from the same cursor the header left positioned.
+        // Body, from where the header reads left off.
         // Use byte limit instead of line count — large uncompressed streams can have
         // hundreds of thousands of short lines (e.g., vector path drawing commands). ~keep
         const MAX_BYTES: usize = 100 * 1024 * 1024; // 100 MB safety limit ~keep
 
-        {
-            let reader = &mut cursor;
-            loop {
-                let mut chunk = Vec::new();
-                let bytes_read = reader.read_until(b'\n', &mut chunk)?;
+        let header_end = line_start + header_bytes.len();
+        let body_start = cursor.position() as usize;
+        let split_tail = tail.filter(|_| header_end != body_start);
+        let region_start = tail.filter(|_| split_tail.is_none()).unwrap_or(body_start);
+        let tail_len = split_tail.map_or(0, |start| header_end - start);
+        let mut pos = body_start;
+        let mut end = body_start;
+        loop {
+            let line_end = memchr::memchr(b'\n', &source[pos..]).map_or(source.len(), |at| pos + at + 1);
+            let chunk = &source[pos..line_end];
+            let gathered = tail_len + (end - region_start);
 
-                if data.len() > MAX_BYTES {
-                    tracing::warn!(target: LOG_TARGET,
-                        "Object {} exceeded maximum byte limit ({} bytes), truncating",
-                        obj_ref.id,
-                        MAX_BYTES
-                    );
-                    break;
-                }
-
-                if bytes_read == 0 {
-                    let msg = format!(
-                        "Unexpected EOF while reading object {} (no endobj found after {} bytes)",
-                        obj_ref.id,
-                        data.len()
-                    );
-                    tracing::warn!(target: LOG_TARGET, "{}", msg);
-                    // structured-warnings sink. ~keep
-                    self.push_structured_warning(crate::extractors::warnings::Warning {
-                        category: crate::extractors::warnings::WarningCategory::EofPremature,
-                        page: None,
-                        message: msg,
-                        spec_section: Some("7.5"),
-                    });
-                    // Don't fail - try to parse what we have ~keep
-                    break;
-                }
-
-                if chunk.contains(&b'e')
-                    && let Some(endobj_pos) = find_substring(&chunk, b"endobj")
-                {
-                    data.extend_from_slice(&chunk[..endobj_pos]);
-                    break;
-                }
-
-                data.extend_from_slice(&chunk);
+            if gathered > MAX_BYTES {
+                tracing::warn!(target: LOG_TARGET,
+                    "Object {} exceeded maximum byte limit ({} bytes), truncating",
+                    obj_ref.id,
+                    MAX_BYTES
+                );
+                break;
             }
+
+            if chunk.is_empty() {
+                let msg = format!(
+                    "Unexpected EOF while reading object {} (no endobj found after {} bytes)",
+                    obj_ref.id, gathered
+                );
+                tracing::warn!(target: LOG_TARGET, "{}", msg);
+                // structured-warnings sink. ~keep
+                self.push_structured_warning(crate::extractors::warnings::Warning {
+                    category: crate::extractors::warnings::WarningCategory::EofPremature,
+                    page: None,
+                    message: msg,
+                    spec_section: Some("7.5"),
+                });
+                // Don't fail - try to parse what we have ~keep
+                break;
+            }
+
+            if chunk.contains(&b'e')
+                && let Some(endobj_pos) = find_substring(chunk, b"endobj")
+            {
+                end = pos + endobj_pos;
+                break;
+            }
+
+            end = line_end;
+            pos = line_end;
         }
+        let gathered_tail;
+        let data: &[u8] = match split_tail {
+            None => &source[region_start..end],
+            Some(start) => {
+                gathered_tail = [&source[start..header_end], &source[body_start..end]].concat();
+                &gathered_tail
+            }
+        };
+        // Stream data parsed from this range shares the source instead of being copied.
+        let _shared = crate::parser::share_streams_from(&self.source_bytes);
 
         tracing::trace!(target: LOG_TARGET,
             "About to parse object {} gen {} ({} bytes)",
@@ -1290,7 +1309,7 @@ impl PdfDocument {
             data.len()
         );
 
-        let mut obj = match parse_object(&data) {
+        let mut obj = match parse_object(data) {
             Ok((_, parsed_obj)) => parsed_obj,
             Err(e) => {
                 let error_kind = match &e {

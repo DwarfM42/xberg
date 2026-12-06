@@ -763,3 +763,75 @@ fn should_keep_one_slide_entry_when_slide_text_contains_internal_blank_line() {
         "the slide's own text legitimately contains an internal blank line"
     );
 }
+
+
+/// A SummaryInformation stream whose property table declares two pairs (author, title) and, when
+/// `cut`, ends four bytes into the second pair.
+fn summary_information(cut: bool) -> Vec<u8> {
+    let mut stream = vec![0u8; 48];
+    stream[0..2].copy_from_slice(&0xFFFEu16.to_le_bytes());
+    stream[24..28].copy_from_slice(&1u32.to_le_bytes());
+    stream[44..48].copy_from_slice(&48u32.to_le_bytes());
+    let value = |text: &str| {
+        let mut bytes = 30u32.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&(text.len() as u32 + 1).to_le_bytes());
+        bytes.extend_from_slice(text.as_bytes());
+        bytes.push(0);
+        bytes
+    };
+    let (author, title) = (value("Author"), value("Deck title"));
+    let table_end = 8 + 2 * 8;
+    let mut set = Vec::new();
+    set.extend_from_slice(&0u32.to_le_bytes());
+    set.extend_from_slice(&2u32.to_le_bytes());
+    for (id, offset) in [(4u32, table_end), (2u32, table_end + author.len())] {
+        set.extend_from_slice(&id.to_le_bytes());
+        set.extend_from_slice(&(offset as u32).to_le_bytes());
+    }
+    set.extend_from_slice(&author);
+    set.extend_from_slice(&title);
+    stream.extend_from_slice(&set);
+    if cut {
+        stream.truncate(48 + 8 + 8 + 4);
+    }
+    stream
+}
+
+/// A cut SummaryInformation changes only the supplier's document metadata: the slides the product
+/// projects (text, title, notes, tables) are the same with or without it.
+#[test]
+fn a_cut_summary_information_changes_metadata_only() {
+    use std::io::Write;
+    let records = [
+        container(RT_SLIDE, &text_chars_atom("first slide")),
+        container(RT_SLIDE, &text_chars_atom("second slide")),
+    ]
+    .concat();
+    let deck = |summary: Option<Vec<u8>>| {
+        let mut comp = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+        comp.create_stream("/PowerPoint Document").unwrap().write_all(&records).unwrap();
+        if let Some(summary) = summary {
+            comp.create_stream("/\x05SummaryInformation").unwrap().write_all(&summary).unwrap();
+        }
+        extract_ppt_text(&comp.into_inner().into_inner()).unwrap()
+    };
+    let whole = deck(Some(summary_information(false)));
+    let cut = deck(Some(summary_information(true)));
+    let none = deck(None);
+
+    assert_eq!(whole.metadata.author.as_deref(), Some("Author"));
+    assert_eq!(whole.metadata.title.as_deref(), Some("Deck title"));
+    assert_eq!((cut.metadata.author.as_deref(), cut.metadata.title.as_deref()), (None, None));
+
+    let projected = |result: &PptExtractionResult| {
+        result
+            .slides
+            .iter()
+            .map(|s| (s.number, s.text.clone(), s.title.clone(), s.notes.clone(), s.tables.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(projected(&whole).len(), 2);
+    assert_eq!(projected(&whole), projected(&cut));
+    assert_eq!(projected(&whole), projected(&none));
+    assert!(whole.processing_warnings.is_empty() && cut.processing_warnings.is_empty());
+}

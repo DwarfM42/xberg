@@ -3,6 +3,7 @@ members = [
     "crates/xberg",
     "crates/xberg-candle-ocr",
     "crates/xberg-cli",
+    "crates/xberg-document-budget",
     "crates/xberg-ffi",
     "crates/xberg-gliner",
     "crates/xberg-jni",
@@ -16,6 +17,7 @@ members = [
     "crates/xberg-py",
     "crates/xberg-tesseract",
     "crates/xberg-wasm",
+    "vendored/roxmltree",
     "packages/dart/rust",
     "packages/swift/rust",
     "tools/benchmark-harness",
@@ -179,6 +181,7 @@ xberg-gliner = { path = "./crates/xberg-gliner", version = "1.4.0", default-feat
 # hiding a different lib name is what cost twelve days of dropped font warnings in GH#697.
 # Path dependency inside the workspace; needs no [patch.crates-io] entry.
 xberg-native-pdf = { path = "./crates/xberg-native-pdf", version = "1.4.0" }
+xberg-document-budget = { path = "./crates/xberg-document-budget", version = "1.4.0" }
 
 [patch.crates-io]
 # Out-of-tree overrides are forbidden here: CI and standalone documentation snippets

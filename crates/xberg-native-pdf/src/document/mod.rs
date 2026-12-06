@@ -70,7 +70,7 @@ pub enum PageRotation {
 /// future file-backed variant can be re-introduced without touching call
 /// sites.
 enum PdfReader {
-    Memory(BufReader<Cursor<Vec<u8>>>),
+    Memory(BufReader<Cursor<bytes::Bytes>>),
 }
 
 impl Read for PdfReader {
@@ -679,7 +679,7 @@ pub struct PdfDocument {
     /// by absolute offset (see `bytes_at`), so the document carries no shared
     /// read cursor and a page read never depends on what another page read
     /// first. ~keep
-    pub source_bytes: Vec<u8>,
+    pub source_bytes: bytes::Bytes,
     /// PDF version (major, minor)
     version: (u8, u8),
     /// Cross-reference table mapping object IDs to byte offsets
@@ -850,7 +850,7 @@ pub struct PdfDocument {
     pub(crate) xobject_text_free_cache: Mutex<HashSet<ObjectRef>>,
     /// Cache of decompressed Form XObject streams. Bounded at 50MB total.
     /// Avoids repeated FlateDecode decompression of shared Form XObjects.
-    pub(crate) xobject_stream_cache: Mutex<HashMap<ObjectRef, std::sync::Arc<Vec<u8>>>>,
+    pub(crate) xobject_stream_cache: Mutex<HashMap<ObjectRef, std::sync::Arc<xberg_document_budget::HeldBytes>>>,
     pub(crate) xobject_stream_cache_bytes: AtomicUsize,
     /// Cache of extracted TextSpan results from self-contained Form XObjects
     /// (those with own /Resources/Font), with the nesting required for a complete run.
@@ -866,7 +866,7 @@ pub struct PdfDocument {
     /// Regions marked for erasure per page. Mutex for `&self` write-path methods.
     pub(crate) erase_regions: Mutex<HashMap<usize, Vec<crate::geometry::Rect>>>,
     /// LRU cache of decompressed page content streams, keyed by page index.
-    page_content_cache: Mutex<BoundedEntryCache<usize, std::sync::Arc<Vec<u8>>>>,
+    page_content_cache: Mutex<BoundedEntryCache<usize, std::sync::Arc<xberg_document_budget::HeldBytes>>>,
     /// LRU cache of postprocessed [`TextSpan`]s per page. `to_markdown`/`to_html`
     /// reach `extract_spans` twice per page — once directly, once via
     /// `extract_page_tables` → `extract_words` → `page_reading_order`; this serves

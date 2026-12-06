@@ -378,6 +378,66 @@ impl TaskJoinError {
     }
 }
 
+/// A fact an extractor proved about the document itself, carried as the typed source of a
+/// [`XbergError::Parsing`] so [`XbergError::failure_cause`] reads its cause rather than its text.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+#[cfg_attr(alef, alef(skip))]
+pub struct DocumentFault {
+    pub cause: FailureCause,
+    pub message: String,
+}
+
+impl DocumentFault {
+    pub(crate) fn parsing(cause: FailureCause, message: impl Into<String>) -> XbergError {
+        let message = message.into();
+        XbergError::Parsing {
+            message: message.clone(),
+            source: Some(Box::new(Self { cause, message })),
+        }
+    }
+}
+
+/// Type a failure to open or read one member of an in-memory ZIP archive.
+///
+/// The bytes sit in memory behind a cursor that cannot fail, so a data, input or EOF error can
+/// only come from the archive's own bytes (a CRC or declared-size mismatch, a broken deflate
+/// stream, a header past the end). Any other kind, such as `Other` or `OutOfMemory`, proves
+/// nothing about the document and keeps its `io::Error` so the operation stops.
+#[cfg(any(feature = "office", feature = "iwork"))]
+pub(crate) fn zip_member_fault(member: &str, error: zip::result::ZipError) -> XbergError {
+    use std::io::ErrorKind;
+    use zip::result::ZipError;
+    let message = format!("Failed to read {member}: {error}");
+    match error {
+        ZipError::Io(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::InvalidData | ErrorKind::InvalidInput | ErrorKind::UnexpectedEof
+            ) =>
+        {
+            DocumentFault::parsing(FailureCause::Malformed, message)
+        }
+        ZipError::Io(error) => XbergError::Io(error),
+        ZipError::InvalidArchive(_) => DocumentFault::parsing(FailureCause::Malformed, message),
+        ZipError::UnsupportedArchive(_) | ZipError::CompressionMethodNotSupported(_) => {
+            DocumentFault::parsing(FailureCause::Unsupported, message)
+        }
+        _ => XbergError::parsing(message),
+    }
+}
+
+/// An overrun of the document's decode-work or holding allowance: a work or size limit.
+impl From<xberg_document_budget::Overrun> for XbergError {
+    fn from(overrun: xberg_document_budget::Overrun) -> Self {
+        let cause = match overrun {
+            xberg_document_budget::Overrun::Work => FailureCause::WorkLimit,
+            xberg_document_budget::Overrun::Holding => FailureCause::SizeLimit,
+        };
+        DocumentFault::parsing(cause, overrun.to_string())
+    }
+}
+
 /// The cause of an extraction failure, read only from typed sources in its `source()` chain.
 ///
 /// Messages, variant names and numeric codes are never read, so a failure whose root is not one of the
@@ -426,6 +486,9 @@ fn typed_cause(error: &(dyn std::error::Error + 'static)) -> Option<FailureCause
             _ => FailureCause::SizeLimit,
         });
     }
+    if let Some(error) = error.downcast_ref::<DocumentFault>() {
+        return Some(error.cause);
+    }
     if let Some(error) = error.downcast_ref::<TaskJoinError>() {
         return Some(if error.panicked {
             FailureCause::TaskPanicked
@@ -449,6 +512,8 @@ fn typed_cause(error: &(dyn std::error::Error + 'static)) -> Option<FailureCause
                 FailureCause::Unsupported
             }
             Native::RecursionLimitExceeded(_) | Native::DecompressionLimit(_) => FailureCause::SizeLimit,
+            Native::DecodeWorkLimit(_) => FailureCause::WorkLimit,
+            Native::HoldingLimit(_) => FailureCause::SizeLimit,
             _ => FailureCause::Unknown,
         });
     }
@@ -644,6 +709,11 @@ mod tests {
         assert_eq!(caused_by(Native::EncryptedPdf), FailureCause::PasswordRequired);
         assert_eq!(caused_by(Native::UnsupportedFilter("x".into())), FailureCause::Unsupported);
         assert_eq!(caused_by(Native::DecompressionLimit("x".into())), FailureCause::SizeLimit);
+        assert_eq!(caused_by(Native::DecodeWorkLimit("x".into())), FailureCause::WorkLimit);
+        assert_eq!(caused_by(Native::HoldingLimit("x".into())), FailureCause::SizeLimit);
+        let fault = DocumentFault::parsing(FailureCause::Malformed, "x");
+        assert_eq!(fault.failure_cause(), FailureCause::Malformed);
+        assert_eq!(fault.to_string(), XbergError::parsing("x").to_string());
         // A corrupt stream is not a limit, and a message-only decode error proves nothing.
         assert_eq!(caused_by(Native::Decode("x".into())), FailureCause::Unknown);
     }

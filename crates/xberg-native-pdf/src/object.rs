@@ -239,13 +239,18 @@ impl Object {
                 // Step 1: Decrypt stream data BEFORE applying filters
                 // PDF Spec: Section 7.6.2 - Encryption must be applied before compression ~keep
                 let decrypted_data = decrypt_stream_data(data, decryption_fn, obj_num, gen_num)?;
+                // A decrypted copy is held while the filters read it.
+                let _decrypted_held = match &decrypted_data {
+                    std::borrow::Cow::Owned(bytes) => xberg_document_budget::Held::new(bytes.capacity() as u64)?,
+                    std::borrow::Cow::Borrowed(_) => xberg_document_budget::Held::none(),
+                };
 
                 // Step 2: Apply filters (decompression)
                 // PDF Spec: ISO 32000-1:2008, Section 7.3.8.2 - Stream Objects ~keep
                 let filters = dict.get("Filter").map(extract_filter_names).unwrap_or_default();
 
                 if filters.is_empty() {
-                    Ok(decrypted_data)
+                    Ok(decrypted_data.into_owned())
                 } else {
                     // Get decode parameters if present
                     // PDF Spec: ISO 32000-1:2008, Section 7.4.2 - DecodeParms ~keep
@@ -308,14 +313,14 @@ impl Object {
 ///
 /// Split out of [`Object::decode_stream_data_with_decryption_and_expected_size`] purely
 /// to shorten that method.
-fn decrypt_stream_data(
-    data: &[u8],
+fn decrypt_stream_data<'a>(
+    data: &'a [u8],
     decryption_fn: Option<&dyn Fn(&[u8]) -> Result<Vec<u8>>>,
     obj_num: u32,
     gen_num: u32,
-) -> Result<Vec<u8>> {
+) -> Result<std::borrow::Cow<'a, [u8]>> {
     let Some(decrypt) = decryption_fn else {
-        return Ok(data.to_vec());
+        return Ok(std::borrow::Cow::Borrowed(data));
     };
 
     tracing::debug!(
@@ -327,7 +332,7 @@ fn decrypt_stream_data(
     match decrypt(data) {
         Ok(data) => {
             tracing::debug!(bytes = data.len(), "decryption successful");
-            Ok(data)
+            Ok(std::borrow::Cow::Owned(data))
         }
         Err(error) => {
             tracing::error!(

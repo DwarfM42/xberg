@@ -2,7 +2,7 @@
 //!
 //! Extracts metadata from OpenDocument Text files following the OASIS OpenDocument standard.
 
-use crate::error::{Result, XbergError};
+use crate::error::Result;
 use std::io::Read;
 use zip::ZipArchive;
 
@@ -89,13 +89,13 @@ pub struct OdtProperties {
 /// ```
 #[cfg_attr(alef, alef(skip))]
 pub fn extract_odt_properties<R: Read + std::io::Seek>(archive: &mut ZipArchive<R>) -> Result<OdtProperties> {
-    let xml_content = match super::read_zip_entry_to_string(archive, "meta.xml", "meta.xml")? {
+    let (xml_content, _xml_held) = match super::read_zip_entry_to_string(archive, "meta.xml", "meta.xml")? {
         Some(content) => content,
         None => return Ok(OdtProperties::default()),
     };
 
     let doc = roxmltree::Document::parse(&xml_content)
-        .map_err(|e| XbergError::parsing(format!("Failed to parse meta.xml: {}", e)))?;
+        .map_err(|e| super::xml_tree_error("meta.xml", e))?;
 
     let root = doc.root_element();
 

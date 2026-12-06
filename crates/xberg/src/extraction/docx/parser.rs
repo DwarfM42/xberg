@@ -3058,14 +3058,14 @@ impl<R: Read + Seek> DocxParser<R> {
     fn parse(mut self, budget: &mut SecurityBudget) -> Result<(Document, BodyHyperlinks), DocxParseError> {
         let mut document = Document::new();
 
-        if let Ok(rels_xml) = self.read_file("word/_rels/document.xml.rels") {
+        if let Some(rels_xml) = optional(self.read_file("word/_rels/document.xml.rels"))? {
             self.relationships = Self::parse_relationships_xml(&rels_xml);
         }
 
         let document_xml = self.read_file("word/document.xml")?;
         let (comment_ref_ids, hyperlinks) = self.parse_document_xml(&document_xml, &mut document, budget)?;
 
-        if let Ok(comments_xml) = self.read_file("word/comments.xml") {
+        if let Some(comments_xml) = optional(self.read_file("word/comments.xml"))? {
             self.parse_comments(&comments_xml, &mut document.comments, budget, &mut document.warnings)?;
         }
         if !comment_ref_ids.is_empty() {
@@ -3083,7 +3083,7 @@ impl<R: Read + Seek> DocxParser<R> {
             }
         }
 
-        if let Ok(numbering_xml) = self.read_file("word/numbering.xml") {
+        if let Some(numbering_xml) = optional(self.read_file("word/numbering.xml"))? {
             let numbering = self.parse_numbering(&numbering_xml, budget)?;
             document.numbering_defs = numbering.list_types;
             document.numbering_levels = numbering.levels;
@@ -3091,7 +3091,7 @@ impl<R: Read + Seek> DocxParser<R> {
 
         self.parse_headers_footers(&mut document, budget)?;
 
-        if let Ok(footnotes_xml) = self.read_file("word/footnotes.xml") {
+        if let Some(footnotes_xml) = optional(self.read_file("word/footnotes.xml"))? {
             self.parse_notes(
                 &footnotes_xml,
                 &mut document.footnotes,
@@ -3101,7 +3101,7 @@ impl<R: Read + Seek> DocxParser<R> {
             )?;
         }
 
-        if let Ok(endnotes_xml) = self.read_file("word/endnotes.xml") {
+        if let Some(endnotes_xml) = optional(self.read_file("word/endnotes.xml"))? {
             self.parse_notes(
                 &endnotes_xml,
                 &mut document.endnotes,
@@ -3174,7 +3174,10 @@ impl<R: Read + Seek> DocxParser<R> {
         let file = self
             .archive
             .by_name(path)
-            .map_err(|_| DocxParseError::FileNotFound(path.to_string()))?;
+            .map_err(|error| match error {
+                zip::result::ZipError::FileNotFound => DocxParseError::FileNotFound(path.to_string()),
+                error => DocxParseError::Zip(error),
+            })?;
 
         let mut contents = String::new();
         file.take(read_limit).read_to_string(&mut contents)?;
@@ -4103,7 +4106,7 @@ impl<R: Read + Seek> DocxParser<R> {
         document: &mut Document,
         budget: &mut SecurityBudget,
     ) -> Result<(), DocxParseError> {
-        let rels_xml = self.read_file("word/_rels/document.xml.rels").unwrap_or_default();
+        let rels_xml = optional(self.read_file("word/_rels/document.xml.rels"))?.unwrap_or_default();
         let mut targets = Self::parse_header_footer_relationship_targets(&rels_xml);
 
         // Collect before touching `self.archive` mutably in the read loop below.
@@ -4133,6 +4136,9 @@ impl<R: Read + Seek> DocxParser<R> {
                         document.footers.push(header_footer);
                     }
                 }
+                // A part that exists but cannot be read fails the parse with its cause; only a
+                // target the archive does not have is dropped with this warning.
+                Err(error @ (DocxParseError::Zip(_) | DocxParseError::Io(_))) => return Err(error),
                 Err(_) => {
                     crate::core::diagnostics::push_warning(
                         &mut document.warnings,
@@ -4385,11 +4391,28 @@ pub(crate) fn parse_document_with_hyperlinks(
     limits: &SecurityLimits,
 ) -> crate::error::Result<(Document, BodyHyperlinks)> {
     let cursor = Cursor::new(bytes);
-    let parser = DocxParser::new(cursor, limits)
-        .map_err(|e| crate::error::XbergError::parsing(format!("DOCX parsing failed: {}", e)))?;
-    parser
-        .parse(budget)
-        .map_err(|e| crate::error::XbergError::parsing(format!("DOCX parsing failed: {}", e)))
+    let parser = DocxParser::new(cursor, limits).map_err(docx_error)?;
+    parser.parse(budget).map_err(docx_error)
+}
+
+/// An optional part: `None` when the archive does not have it, its error when it exists but
+/// cannot be read (so its text is never dropped silently).
+fn optional(read: Result<String, DocxParseError>) -> Result<Option<String>, DocxParseError> {
+    match read {
+        Ok(xml) => Ok(Some(xml)),
+        Err(DocxParseError::FileNotFound(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// A DOCX failure: a part's archive or read failure typed as [`crate::error::zip_member_fault`],
+/// everything else with its message as before.
+fn docx_error(error: DocxParseError) -> crate::error::XbergError {
+    match error {
+        DocxParseError::Zip(error) => crate::error::zip_member_fault("a DOCX part", error),
+        DocxParseError::Io(error) => crate::error::zip_member_fault("a DOCX part", zip::result::ZipError::Io(error)),
+        error => crate::error::XbergError::parsing(format!("DOCX parsing failed: {}", error)),
+    }
 }
 
 /// Extract text from DOCX bytes.
@@ -7812,6 +7835,30 @@ mod tests {
             zip.write_all(xml.as_bytes()).unwrap();
         }
         zip.finish().unwrap().into_inner()
+    }
+
+    /// An optional part (footnotes, endnotes, comments, numbering, relationships) the archive does
+    /// not have is absent; one it has but that cannot be read fails the parse as malformed
+    /// instead of dropping its text.
+    #[test]
+    fn an_unreadable_optional_part_is_malformed_and_an_absent_one_is_not_missing_text() {
+        use std::io::Write;
+        let body = list_styled_paragraph("Body words");
+        for part in ["word/footnotes.xml", "word/endnotes.xml", "word/comments.xml", "word/numbering.xml"] {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let options: zip::write::FileOptions<()> =
+                zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zip.start_file("word/document.xml", options).unwrap();
+            zip.write_all(wrap_body(&body).as_bytes()).unwrap();
+            zip.start_file(part, options).unwrap();
+            zip.write_all(&[0xff, 0xfe, b'<', b'a', b'/', b'>']).unwrap();
+            let bytes = zip.finish().unwrap().into_inner();
+            let mut budget = SecurityBudget::with_defaults();
+            let error = parse_document(&bytes, &mut budget, &default_limits()).expect_err(part);
+            assert_eq!(error.failure_cause(), crate::error::FailureCause::Malformed, "{part}: {error}");
+        }
+        let doc = parse_bytes(&docx_with_list_style(&body, &[]));
+        assert_eq!(doc.paragraphs.len(), 1, "no optional part is a document without them");
     }
 
     fn parse_bytes(bytes: &[u8]) -> Document {

@@ -37,6 +37,62 @@ pub mod core_properties;
 pub mod custom_properties;
 pub mod odt_properties;
 
+/// The error of an XML `part` whose tree could not be built. A tree the document's holding
+/// allowance cannot hold is that document's size limit and an allocation refused below it is the
+/// environment's; the parser's own count limits are size limits, and every other failure is in
+/// the in-memory text itself, so it is malformed.
+pub(crate) fn xml_tree_error(part: &str, error: roxmltree::Error) -> crate::XbergError {
+    use crate::error::{DocumentFault, FailureCause};
+    let message = format!("Failed to parse {part}: {error}");
+    match error {
+        roxmltree::Error::HoldingLimitReached => xberg_document_budget::Overrun::Holding.into(),
+        roxmltree::Error::AllocationFailed => {
+            crate::XbergError::Io(std::io::Error::new(std::io::ErrorKind::OutOfMemory, message))
+        }
+        roxmltree::Error::NodesLimitReached
+        | roxmltree::Error::AttributesLimitReached
+        | roxmltree::Error::NamespacesLimitReached => DocumentFault::parsing(FailureCause::SizeLimit, message),
+        _ => DocumentFault::parsing(FailureCause::Malformed, message),
+    }
+}
+
+/// Read an XML `part` of an in-memory ZIP as text, each growth of its buffer charged to the
+/// document's holding allowance before it is allocated; the returned charge lives as long as the
+/// caller keeps it. Past the allowance it is the document's size limit, a refused allocation the
+/// environment's, a read failure typed as [`crate::error::zip_member_fault`], and text that is
+/// not UTF-8 malformed.
+pub(crate) fn read_xml_part(
+    mut reader: impl std::io::Read,
+    part: &str,
+) -> crate::Result<(String, xberg_document_budget::Held)> {
+    let mut held = xberg_document_budget::Held::none();
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let read = match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(crate::error::zip_member_fault(part, zip::result::ZipError::Io(error))),
+        };
+        xberg_document_budget::reserve(&mut bytes, read, &mut held).map_err(|error| match error {
+            xberg_document_budget::GrowError::Limit(overrun) => crate::XbergError::from(overrun),
+            xberg_document_budget::GrowError::Alloc(error) => crate::XbergError::Io(std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                format!("Failed to read {part}: {error}"),
+            )),
+        })?;
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+    let text = String::from_utf8(bytes).map_err(|_| {
+        crate::error::DocumentFault::parsing(
+            crate::error::FailureCause::Malformed,
+            format!("Failed to read {part}: stream did not contain valid UTF-8"),
+        )
+    })?;
+    Ok((text, held))
+}
+
 pub use app_properties::DocxAppProperties;
 pub use core_properties::CoreProperties;
 pub use custom_properties::CustomProperties;
@@ -49,7 +105,7 @@ pub(crate) use core_properties::extract_core_properties;
 pub(crate) use custom_properties::extract_custom_properties;
 pub(crate) use odt_properties::extract_odt_properties;
 
-use crate::error::{Result, XbergError};
+use crate::error::Result;
 use roxmltree::Node;
 use std::io::Read;
 use zip::ZipArchive;
@@ -84,16 +140,12 @@ pub(crate) fn read_zip_entry_to_string<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
     entry_path: &str,
     display_name: &str,
-) -> Result<Option<String>> {
+) -> Result<Option<(String, xberg_document_budget::Held)>> {
     match archive.by_name(entry_path) {
-        Ok(file) => {
-            let mut content = String::new();
-            file.take(MAX_METADATA_ENTRY_SIZE)
-                .read_to_string(&mut content)
-                .map_err(|e| XbergError::parsing(format!("Failed to read {display_name}: {e}")))?;
-            Ok(Some(content))
-        }
-        Err(_) => Ok(None),
+        // Charged like the body parts: the text is held while its caller keeps the charge.
+        Ok(file) => read_xml_part(file.take(MAX_METADATA_ENTRY_SIZE), display_name).map(Some),
+        Err(zip::result::ZipError::FileNotFound) => Ok(None),
+        Err(error) => Err(crate::error::zip_member_fault(display_name, error)),
     }
 }
 

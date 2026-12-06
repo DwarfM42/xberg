@@ -105,6 +105,12 @@ fn parse_pages(content: &[u8], limits: &SecurityLimits) -> Result<PagesData> {
         other_paths.clear();
     }
 
+    // An inline extraction fails the document with the member's typed cause; elsewhere a failed
+    // member stays a warning and the others are kept (#106).
+    #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
+    let typed = crate::core::runtime::inline();
+    #[cfg(not(all(feature = "tokio-runtime", not(target_arch = "wasm32"))))]
+    let typed = false;
     let mut warnings: Vec<ProcessingWarning> = Vec::new();
 
     let mut doc_texts: Vec<String> = Vec::new();
@@ -114,7 +120,7 @@ fn parse_pages(content: &[u8], limits: &SecurityLimits) -> Result<PagesData> {
                 let texts = extract_text_from_proto(&decompressed, &mut budget)?;
                 doc_texts.extend(texts);
             }
-            Err(error) if matches!(&error, crate::error::XbergError::Security { .. }) => return Err(error),
+            Err(error) if typed || matches!(&error, crate::error::XbergError::Security { .. }) => return Err(error),
             Err(error) => {
                 tracing::debug!(%error, "Skipping IWA file (decompression failed): {path}");
                 push_member_parse_warning(&mut warnings, path, &error);
@@ -129,7 +135,7 @@ fn parse_pages(content: &[u8], limits: &SecurityLimits) -> Result<PagesData> {
                 let texts = extract_text_from_proto(&decompressed, &mut budget)?;
                 other_texts_raw.extend(texts);
             }
-            Err(error) if matches!(&error, crate::error::XbergError::Security { .. }) => return Err(error),
+            Err(error) if typed || matches!(&error, crate::error::XbergError::Security { .. }) => return Err(error),
             Err(error) => {
                 tracing::debug!(%error, "Skipping IWA file (decompression failed): {path}");
                 push_member_parse_warning(&mut warnings, path, &error);
@@ -348,5 +354,52 @@ mod tests {
             "warning must name the failed member: {}",
             data.warnings[0].message
         );
+    }
+
+    /// Inline, a member that fails proves its cause for the whole document, and the good member's
+    /// text is not returned on its own.
+    #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
+    #[test]
+    fn inline_member_failures_keep_their_typed_cause() {
+        use crate::error::FailureCause;
+        let good = iwa_text_frame("Body text");
+        let inline_cause = |broken: &[u8]| {
+            let archive = pages_zip(&[("Index/Document-1.iwa", &good), ("Index/Document-2.iwa", broken)]);
+            crate::core::runtime::with_inline(|| parse_pages(&archive, &SecurityLimits::default()))
+                .map(|_| ())
+                .unwrap_err()
+                .failure_cause()
+        };
+        assert_eq!(inline_cause(&[1, 0, 0]), FailureCause::Malformed, "trailing framing bytes");
+        assert_eq!(inline_cause(&[1, 9, 0, 0, 0]), FailureCause::Malformed, "chunk past the end");
+        assert_eq!(inline_cause(&[0, 2, 0, 0, 0xff, 0xff]), FailureCause::Malformed, "Snappy violation");
+        assert_eq!(inline_cause(&[2, 0, 0, 0]), FailureCause::Unsupported, "unknown chunk type");
+
+        // A stored member whose bytes no longer match its CRC.
+        let mut archive = pages_zip(&[("Index/Document-1.iwa", &good)]);
+        let at = archive.windows(9).position(|w| w == b"Body text").unwrap();
+        archive[at] = b'X';
+        let error = crate::core::runtime::with_inline(|| parse_pages(&archive, &SecurityLimits::default()))
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(error.failure_cause(), FailureCause::Malformed, "{error}");
+    }
+
+    /// Only data errors of the in-memory archive are the document's; other I/O stops the operation.
+    #[test]
+    fn member_io_kinds_split_document_from_environment() {
+        use crate::error::FailureCause;
+        use std::io::{Error, ErrorKind};
+        use zip::result::ZipError;
+        let cause = |error: ZipError| super::super::member_fault("m", error).failure_cause();
+        for kind in [ErrorKind::InvalidData, ErrorKind::InvalidInput, ErrorKind::UnexpectedEof] {
+            assert_eq!(cause(ZipError::Io(Error::new(kind, "x"))), FailureCause::Malformed, "{kind:?}");
+        }
+        for kind in [ErrorKind::Other, ErrorKind::OutOfMemory, ErrorKind::PermissionDenied] {
+            assert_eq!(cause(ZipError::Io(Error::new(kind, "x"))), FailureCause::Unknown, "{kind:?}");
+        }
+        assert_eq!(cause(ZipError::InvalidArchive("x".into())), FailureCause::Malformed);
+        assert_eq!(cause(ZipError::UnsupportedArchive("x")), FailureCause::Unsupported);
+        assert_eq!(cause(ZipError::FileNotFound), FailureCause::Unknown);
     }
 }

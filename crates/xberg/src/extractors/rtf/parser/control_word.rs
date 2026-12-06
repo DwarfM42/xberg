@@ -1,6 +1,6 @@
 //! RTF control-word dispatch used by [`super::text_extract::extract_text_from_rtf`].
 
-use super::{FormattingTracker, ParagraphMeta};
+use super::{FormattingTracker, GroupText, ParagraphMeta, Scoped};
 use crate::extractors::rtf::images::{RtfImage, extract_pict_image};
 use crate::extractors::rtf::tables::TableState;
 use crate::types::Table;
@@ -21,20 +21,20 @@ pub(super) struct ControlWordCtx<'a> {
     pub(super) ensure_table: &'a dyn Fn(&mut Option<TableState>),
     pub(super) finalize_table: &'a dyn Fn(&mut Option<TableState>, &mut Vec<Table>),
     pub(super) plain: bool,
-    pub(super) group_has_text: &'a mut [bool],
+    pub(super) group_text: &'a mut GroupText,
     pub(super) cur_heading_level: &'a mut u8,
     pub(super) cur_list_level: &'a mut Option<u8>,
     pub(super) cur_list_id: &'a mut Option<u16>,
     pub(super) cur_ordered: &'a mut bool,
     pub(super) para_metas: &'a mut Vec<ParagraphMeta>,
     pub(super) para_meta_emitted: &'a mut bool,
-    pub(super) uc_stack: &'a mut Vec<u8>,
-    pub(super) ansi_codepage_stack: &'a mut [u32],
+    pub(super) uc: &'a mut Scoped<u8>,
+    pub(super) ansi_codepage: &'a mut Scoped<u32>,
     pub(super) footnote_count: &'a mut usize,
     pub(super) pending_boundary_space: &'a mut bool,
-    pub(super) hidden_stack: &'a mut Vec<bool>,
+    pub(super) hidden: &'a mut Scoped<bool>,
     pub(super) fmt_tracker: &'a mut FormattingTracker,
-    pub(super) font_id_stack: &'a mut [Option<u16>],
+    pub(super) font_id: &'a mut Scoped<Option<u16>>,
     pub(super) default_font_id: &'a mut Option<u16>,
 }
 
@@ -65,10 +65,8 @@ pub(super) fn handle_control_word(
 fn handle_scope_control_word(control_word: &str, param: Option<i32>, ctx: &mut ControlWordCtx) -> bool {
     match control_word {
         "f" => {
-            if let Some(val) = param
-                && let Some(font_id) = ctx.font_id_stack.last_mut()
-            {
-                *font_id = Some(val.max(0) as u16);
+            if let Some(val) = param {
+                ctx.font_id.set(Some(val.max(0) as u16));
             }
         }
         "deff" => {
@@ -78,9 +76,7 @@ fn handle_scope_control_word(control_word: &str, param: Option<i32>, ctx: &mut C
         }
         "v" => {
             let hidden = param.unwrap_or(1) != 0;
-            if let Some(h) = ctx.hidden_stack.last_mut() {
-                *h = hidden;
-            }
+            ctx.hidden.set(hidden);
         }
         "pard" => handle_pard_control_word(ctx),
         "outlinelevel" => {
@@ -95,18 +91,15 @@ fn handle_scope_control_word(control_word: &str, param: Option<i32>, ctx: &mut C
             *ctx.cur_list_id = Some(param.unwrap_or(0) as u16);
         }
         "uc" => {
-            if let Some(val) = param
-                && let Some(uc) = ctx.uc_stack.last_mut()
-            {
-                *uc = val.max(0) as u8;
+            if let Some(val) = param {
+                ctx.uc.set(val.max(0) as u8);
             }
         }
         "ansicpg" => {
             if let Some(val) = param
                 && val > 0
-                && let Some(codepage) = ctx.ansi_codepage_stack.last_mut()
             {
-                *codepage = val as u32;
+                ctx.ansi_codepage.set(val as u32);
             }
         }
         _ => return false,
@@ -134,9 +127,7 @@ fn handle_text_emission_control_word(
                 state.current_cell.push_str(&marker);
             } else {
                 ctx.result.push_str(&marker);
-                if let Some(flag) = ctx.group_has_text.last_mut() {
-                    *flag = true;
-                }
+                ctx.group_text.mark();
             }
         }
         "pict" => handle_pict_control_word(chars, ctx),
@@ -148,9 +139,7 @@ fn handle_text_emission_control_word(
                 state.current_cell.push('\t');
             } else {
                 ctx.result.push('\t');
-                if let Some(flag) = ctx.group_has_text.last_mut() {
-                    *flag = true;
-                }
+                ctx.group_text.mark();
             }
         }
         "bullet" | "lquote" | "rquote" | "ldblquote" | "rdblquote" | "endash" | "emdash" => {
@@ -212,9 +201,7 @@ fn handle_table_or_formatting_control_word(control_word: &str, param: Option<i32
                 .update_color(ctx.result.len(), param.unwrap_or(0) as u16);
         }
         "plain" => {
-            if let Some(h) = ctx.hidden_stack.last_mut() {
-                *h = false;
-            }
+            ctx.hidden.set(false);
             ctx.fmt_tracker.reset_all(ctx.result.len());
         }
         _ => {}
@@ -244,9 +231,7 @@ fn literal_char_for_control_word(word: &str) -> Option<char> {
 /// bookkeeping every such control word performs. ~keep
 fn push_literal_char(ctx: &mut ControlWordCtx, ch: char) {
     ctx.result.push(ch);
-    if let Some(flag) = ctx.group_has_text.last_mut() {
-        *flag = true;
-    }
+    ctx.group_text.mark();
 }
 
 /// Handle `\pard`: close the current paragraph and reset per-paragraph state.
@@ -262,9 +247,7 @@ fn handle_pard_control_word(ctx: &mut ControlWordCtx) {
         });
         ctx.result.push('\n');
         ctx.result.push('\n');
-        if let Some(flag) = ctx.group_has_text.last_mut() {
-            *flag = true;
-        }
+        ctx.group_text.mark();
     }
     *ctx.para_meta_emitted = false;
     *ctx.cur_heading_level = 0;
@@ -301,12 +284,10 @@ fn handle_u_control_word(
             }
             *ctx.pending_boundary_space = false;
             ctx.result.push(c);
-            if let Some(flag) = ctx.group_has_text.last_mut() {
-                *flag = true;
-            }
+            ctx.group_text.mark();
         }
     }
-    let uc_count = ctx.uc_stack.last().copied().unwrap_or(1);
+    let uc_count = ctx.uc.get();
     let mut skipped = 0u8;
     while skipped < uc_count {
         let Some(&next) = chars.peek() else { break };
@@ -346,9 +327,7 @@ fn handle_pict_control_word(chars: &mut std::iter::Peekable<std::str::Chars>, ct
         {
             state.current_cell.push_str(&img_md);
         } else {
-            if let Some(flag) = ctx.group_has_text.last_mut() {
-                *flag = true;
-            }
+            ctx.group_text.mark();
             ctx.result.push_str(&img_md);
         }
     }
@@ -385,9 +364,7 @@ fn handle_par_or_line(ctx: &mut ControlWordCtx) {
         ctx.result.push('\n');
         ctx.result.push('\n');
     }
-    if let Some(flag) = ctx.group_has_text.last_mut() {
-        *flag = true;
-    }
+    ctx.group_text.mark();
 }
 
 /// Handle `\row`: close the current table row and emit its text placeholder.
@@ -405,9 +382,7 @@ fn handle_row_control_word(ctx: &mut ControlWordCtx) {
     ctx.result.push_str("[TABLE_ROW]");
     ctx.result.push('\n');
     ctx.result.push('\n');
-    if let Some(flag) = ctx.group_has_text.last_mut() {
-        *flag = true;
-    }
+    ctx.group_text.mark();
     *ctx.para_meta_emitted = true;
     ctx.para_metas.push(ParagraphMeta {
         is_table: true,

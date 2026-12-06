@@ -82,7 +82,7 @@ pub struct CoreProperties {
 /// ```
 #[cfg_attr(alef, alef(skip))]
 pub fn extract_core_properties<R: Read + std::io::Seek>(archive: &mut ZipArchive<R>) -> Result<CoreProperties> {
-    let xml_content = match super::read_zip_entry_to_string(archive, "docProps/core.xml", "core.xml")? {
+    let (xml_content, _xml_held) = match super::read_zip_entry_to_string(archive, "docProps/core.xml", "core.xml")? {
         Some(content) => content,
         None => return Ok(CoreProperties::default()),
     };

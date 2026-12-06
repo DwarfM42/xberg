@@ -162,6 +162,7 @@ fn try_zlib_decode(input: &[u8], limit: u64) -> Result<PrimaryAttempt> {
                 );
                 return Ok(PrimaryAttempt::Recovered(output));
             }
+            crate::decoders::charge_decoded(output.len())?;
             Ok(PrimaryAttempt::Failed(e))
         }
     }
@@ -193,6 +194,7 @@ fn try_raw_deflate(input: &[u8], limit: u64) -> Result<PrimaryAttempt> {
                 );
                 return Ok(PrimaryAttempt::Recovered(output));
             }
+            crate::decoders::charge_decoded(output.len())?;
             Ok(PrimaryAttempt::Failed(deflate_err))
         }
     }
@@ -316,6 +318,7 @@ fn try_header_skip_deflate(input: &[u8], limit: u64) -> Result<Option<Vec<u8>>> 
                 );
                 return Ok(Some(output));
             }
+            crate::decoders::charge_decoded(output.len())?;
             Ok(None)
         }
     }
@@ -364,6 +367,7 @@ fn try_corrected_header(input: &[u8], limit: u64) -> Result<Option<Vec<u8>>> {
         return Ok(Some(output));
     }
     tracing::debug!(filter = "FlateDecode", "header correction failed");
+    crate::decoders::charge_decoded(output.len())?;
     Ok(None)
 }
 
@@ -418,6 +422,8 @@ fn try_offset_deflate(input: &[u8], offset: usize, limit: u64) -> Result<Option<
                 "brute-force partial recovery has no valid PDF operators, trying next offset"
             );
         }
+        // A discarded attempt was still decoding work.
+        crate::decoders::charge_decoded(output.len())?;
         return Ok(None);
     }
 

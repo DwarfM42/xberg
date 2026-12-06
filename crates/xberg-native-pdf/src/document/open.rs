@@ -18,6 +18,17 @@ impl PdfDocument {
     /// Returns an error if the PDF data is invalid, unsupported, or cannot be parsed.
     #[tracing::instrument(name = "pdf.from_bytes", skip_all, fields(bytes = data.len()))]
     pub fn from_bytes(data: Vec<u8>) -> Result<Self> {
+        // `Bytes::from` takes over the vector's buffer without copying it.
+        Self::from_shared(bytes::Bytes::from(data))
+    }
+
+    /// Open a PDF document over bytes the caller shares with it, without copying them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the PDF data is invalid, unsupported, or cannot be parsed.
+    #[tracing::instrument(name = "pdf.from_shared", skip_all, fields(bytes = data.len()))]
+    pub fn from_shared(data: bytes::Bytes) -> Result<Self> {
         match Self::open_from_bytes_inner(data) {
             Ok(document) => Ok(document),
             Err(error) => {
@@ -80,7 +91,7 @@ impl PdfDocument {
     /// Parse `data` into a document. The reader built here lives only for the
     /// header, xref and trailer parse; the finished document keeps the bytes and
     /// reads them by offset instead. ~keep
-    fn open_from_bytes_inner(data: Vec<u8>) -> Result<Self> {
+    fn open_from_bytes_inner(data: bytes::Bytes) -> Result<Self> {
         let mut reader = PdfReader::Memory(BufReader::new(Cursor::new(data)));
         // Parse header with lenient mode by default (handle PDFs with binary prefixes) ~keep
         let (major, minor, header_offset) = parse_header(&mut reader, true)?;
@@ -255,7 +266,7 @@ impl PdfDocument {
     }
 
     fn build_document(
-        parsed: (Vec<u8>, (u8, u8), CrossRefTable, Object),
+        parsed: (bytes::Bytes, (u8, u8), CrossRefTable, Object),
         recovery: (u64, bool, Option<HashMap<u32, u64>>),
     ) -> Self {
         let (source_bytes, version, xref, trailer) = parsed;

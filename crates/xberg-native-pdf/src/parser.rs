@@ -258,7 +258,7 @@ fn parse_object_at_depth(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
                     final_input,
                     Object::Stream {
                         dict,
-                        data: bytes::Bytes::from(stream_data),
+                        data: stream_bytes(stream_data),
                     },
                 ));
             }
@@ -273,6 +273,37 @@ fn parse_object_at_depth(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
     }
 }
 
+thread_local! {
+    /// The document source that stream data parsed on this thread may share.
+    static SHARED_SOURCE: std::cell::RefCell<Option<bytes::Bytes>> = const { std::cell::RefCell::new(None) };
+}
+
+/// While alive, stream data parsed on this thread from a slice of `source` shares `source`
+/// instead of copying it; dropping it restores what was shared before.
+pub(crate) struct ShareStreams(Option<bytes::Bytes>);
+
+pub(crate) fn share_streams_from(source: &bytes::Bytes) -> ShareStreams {
+    ShareStreams(SHARED_SOURCE.with(|shared| shared.replace(Some(source.clone()))))
+}
+
+impl Drop for ShareStreams {
+    fn drop(&mut self) {
+        SHARED_SOURCE.with(|shared| *shared.borrow_mut() = self.0.take());
+    }
+}
+
+/// `data` as stream bytes: a view of the shared source when it lies inside it, else a copy.
+fn stream_bytes(data: &[u8]) -> bytes::Bytes {
+    SHARED_SOURCE.with(|shared| match &*shared.borrow() {
+        Some(source) if source.as_ptr_range().start <= data.as_ptr_range().start
+            && data.as_ptr_range().end <= source.as_ptr_range().end =>
+        {
+            source.slice_ref(data)
+        }
+        _ => bytes::Bytes::copy_from_slice(data),
+    })
+}
+
 /// Parse stream data after the `stream` keyword.
 ///
 /// Stream data starts after a newline following `stream` and ends with `endstream`.
@@ -280,7 +311,7 @@ fn parse_object_at_depth(input: &[u8], depth: usize) -> IResult<&[u8], Object> {
 ///
 /// PDF Spec: ISO 32000-1:2008, Section 7.3.8.1 - Stream Objects
 /// The keyword stream must be followed by either a CRLF or LF sequence, but not CR alone.
-fn parse_stream_data<'a>(input: &'a [u8], dict: &HashMap<String, Object>) -> IResult<&'a [u8], Vec<u8>> {
+fn parse_stream_data<'a>(input: &'a [u8], dict: &HashMap<String, Object>) -> IResult<&'a [u8], &'a [u8]> {
     // SPEC COMPLIANCE: PDF Spec ISO 32000-1:2008, Section 7.3.8.1 states that
     // the 'stream' keyword must be followed by either CRLF or LF, but NOT CR alone.
     //
@@ -324,7 +355,7 @@ fn parse_stream_data<'a>(input: &'a [u8], dict: &HashMap<String, Object>) -> IRe
     {
         let length = length as usize;
         if length <= input.len() {
-            let stream_data = input[..length].to_vec();
+            let stream_data = &input[..length];
             let remaining = &input[length..];
 
             let ws_result: nom::IResult<&[u8], &[u8]> =
@@ -354,7 +385,7 @@ fn parse_stream_data<'a>(input: &'a [u8], dict: &HashMap<String, Object>) -> IRe
             if end > 0 && input[end - 1] == b'\r' {
                 end -= 1;
             }
-            let stream_data = input[..end].to_vec();
+            let stream_data = &input[..end];
             let remaining = &input[pos..];
             let (remaining, _) = token(remaining)?;
             return Ok((remaining, stream_data));
@@ -382,7 +413,7 @@ fn parse_stream_data<'a>(input: &'a [u8], dict: &HashMap<String, Object>) -> IRe
         if end > 0 && input[end - 1] == b'\r' {
             end -= 1;
         }
-        let stream_data = input[..end].to_vec();
+        let stream_data = &input[..end];
         let remaining = &input[pos..];
 
         let (remaining, _) = token(remaining)?;

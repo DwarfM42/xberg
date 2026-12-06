@@ -4,7 +4,7 @@
 use super::control_word::{ControlWordCtx, handle_control_word};
 use super::group_close::{close_annotation_group, close_footnote_group, close_listtext_group, close_shptxt_group};
 use super::{
-    FldrsltCloseState, FormattingTracker, ParagraphMeta, RtfFormattingData, close_fldinst_group, close_fldrslt_group,
+    FldrsltCloseState, FormattingTracker, GroupText, ParagraphMeta, Room, RtfFormattingData, Scoped, reserve_one, room, close_fldinst_group, close_fldrslt_group,
     consume_adjacent_hex_escape, parse_font_charset_table, parse_rtf_color_table, resolve_decode_codepage,
 };
 use crate::extractors::rtf::encoding::{decode_ansi_bytes, parse_hex_byte, parse_rtf_control_word};
@@ -60,14 +60,13 @@ struct TextOutput {
     plain: bool,
 }
 
-#[derive(Default)]
 struct TextScope {
-    group_has_text: Vec<bool>,
-    uc_stack: Vec<u8>,
-    ansi_codepage_stack: Vec<u32>,
+    group_text: GroupText,
+    uc: Scoped<u8>,
+    ansi_codepage: Scoped<u32>,
     pending_boundary_space: bool,
-    hidden_stack: Vec<bool>,
-    font_id_stack: Vec<Option<u16>>,
+    hidden: Scoped<bool>,
+    font_id: Scoped<Option<u16>>,
     // \deff is document-wide; active font and codepage inherit group scopes. ~keep
     default_font_id: Option<u16>,
     font_charsets: HashMap<u16, u32>,
@@ -75,8 +74,60 @@ struct TextScope {
     skip_depth: i32,
     expect_destination: bool,
     ignorable_pending: bool,
-    picture_groups: Vec<PictureGroupState>,
+    pictures: PictureScopes,
     pending_primary: Option<PendingPrimary>,
+}
+
+/// The picture state of the open groups. A group inherits its parent's role; only a group that
+/// declares a `\shppict`/`\nonshppict` wrapper is recorded. Unlike the other scopes, a `}` with no
+/// open group also leaves the root level, after which no group is open until the next `{`.
+struct PictureScopes {
+    open: usize,
+    marked: Vec<(usize, PictureGroupState)>,
+    room: Room,
+}
+
+impl PictureScopes {
+    fn new(room: &Room) -> Self {
+        Self {
+            open: 1,
+            marked: Vec::new(),
+            room: room.clone(),
+        }
+    }
+
+    /// The innermost open group's role, `None` when no group is open.
+    fn role(&self) -> Option<PictureRole> {
+        (self.open > 0).then(|| self.marked.last().map(|(_, group)| group.role).unwrap_or_default())
+    }
+
+    fn open(&mut self) {
+        self.open += 1;
+    }
+
+    /// Record the innermost open group's wrapper.
+    fn mark(&mut self, group: PictureGroupState) {
+        let Some(level) = self.open.checked_sub(1) else {
+            return;
+        };
+        match self.marked.last_mut() {
+            Some((marked, state)) if *marked == level => *state = group,
+            _ => {
+                if reserve_one(&mut self.marked, &self.room) {
+                    self.marked.push((level, group));
+                }
+            }
+        }
+    }
+
+    /// Leave the innermost open group, returning its state.
+    fn close(&mut self) -> Option<PictureGroupState> {
+        self.open = self.open.checked_sub(1)?;
+        match self.marked.last() {
+            Some(&(level, _)) if level == self.open => self.marked.pop().map(|(_, group)| group),
+            _ => Some(PictureGroupState::default()),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -190,29 +241,37 @@ fn close_picture_group(
 }
 
 impl TextParser {
-    fn new(content: &str, plain: bool) -> Self {
+    fn new(content: &str, plain: bool, room: &Room) -> Self {
         Self {
             output: TextOutput {
                 plain,
                 ..Default::default()
             },
             scope: TextScope {
+                group_text: GroupText::new(room),
+                uc: Scoped::new(1, room),
+                ansi_codepage: Scoped::new(1252, room),
+                pending_boundary_space: false,
+                hidden: Scoped::new(false, room),
+                font_id: Scoped::new(None, room),
+                default_font_id: None,
                 font_charsets: parse_font_charset_table(content),
-                uc_stack: vec![1],
-                hidden_stack: vec![false],
-                ansi_codepage_stack: vec![1252],
-                font_id_stack: vec![None],
-                picture_groups: vec![PictureGroupState::default()],
-                ..Default::default()
+                group_depth: 0,
+                skip_depth: 0,
+                expect_destination: false,
+                ignorable_pending: false,
+                pictures: PictureScopes::new(room),
+                pending_primary: None,
             },
             paragraph: ParagraphState::default(),
             fields: FieldState::default(),
             destinations: TextDestinations::default(),
-            fmt_tracker: FormattingTracker::new(),
+            fmt_tracker: FormattingTracker::new(room),
         }
     }
 
-    fn parse(&mut self, content: &str) {
+    /// Parse `content`, stopping at the first group record `room` cannot pay for.
+    fn parse(&mut self, content: &str, room: &Room) {
         let mut chars = content.chars().peekable();
         while let Some(character) = chars.next() {
             match character {
@@ -223,31 +282,21 @@ impl TextParser {
                 ' ' | '\t' => self.handle_whitespace(),
                 _ => self.handle_text(character),
             }
+            if room.get().is_none() {
+                return;
+            }
         }
     }
 
     fn open_group(&mut self) {
         self.scope.group_depth += 1;
         self.scope.expect_destination = true;
-        self.scope.group_has_text.push(false);
-        let role = self
-            .scope
-            .picture_groups
-            .last()
-            .map(|group| group.role)
-            .unwrap_or_default();
-        self.scope.picture_groups.push(PictureGroupState {
-            role,
-            ..PictureGroupState::default()
-        });
-        let uc = self.scope.uc_stack.last().copied().unwrap_or(1);
-        self.scope.uc_stack.push(uc);
-        let hidden = self.scope.hidden_stack.last().copied().unwrap_or(false);
-        self.scope.hidden_stack.push(hidden);
-        let codepage = self.scope.ansi_codepage_stack.last().copied().unwrap_or(1252);
-        self.scope.ansi_codepage_stack.push(codepage);
-        let font = self.scope.font_id_stack.last().copied().flatten();
-        self.scope.font_id_stack.push(font);
+        self.scope.group_text.open();
+        self.scope.pictures.open();
+        self.scope.uc.open();
+        self.scope.hidden.open();
+        self.scope.ansi_codepage.open();
+        self.scope.font_id.open();
         self.fmt_tracker.push();
         self.scope.pending_boundary_space = false;
     }
@@ -256,7 +305,7 @@ impl TextParser {
         self.scope.group_depth -= 1;
         self.scope.expect_destination = false;
         self.scope.ignorable_pending = false;
-        if let Some(picture_group) = self.scope.picture_groups.pop() {
+        if let Some(picture_group) = self.scope.pictures.close() {
             close_picture_group(
                 picture_group,
                 self.scope.group_depth,
@@ -265,10 +314,10 @@ impl TextParser {
             );
         }
         self.fmt_tracker.pop(self.output.result.len());
-        pop_scope(&mut self.scope.uc_stack);
-        pop_scope(&mut self.scope.hidden_stack);
-        pop_scope(&mut self.scope.ansi_codepage_stack);
-        pop_scope(&mut self.scope.font_id_stack);
+        self.scope.uc.close();
+        self.scope.hidden.close();
+        self.scope.ansi_codepage.close();
+        self.scope.font_id.close();
         if self.scope.skip_depth > 0 && self.scope.group_depth < self.scope.skip_depth {
             self.scope.skip_depth = 0;
         }
@@ -282,7 +331,7 @@ impl TextParser {
         );
         self.close_fields();
         self.close_captures();
-        let produced_text = self.scope.group_has_text.pop().unwrap_or(false);
+        let produced_text = self.scope.group_text.close();
         if produced_text && self.scope.skip_depth == 0 {
             self.scope.pending_boundary_space = true;
         }
@@ -372,9 +421,7 @@ impl TextParser {
             && !self.output.result.ends_with('\n')
         {
             self.output.result.push(' ');
-            if let Some(flag) = self.scope.group_has_text.last_mut() {
-                *flag = true;
-            }
+            self.scope.group_text.mark();
         }
     }
 
@@ -388,7 +435,7 @@ impl TextParser {
         if self.destinations.listtext.active {
             self.destinations.listtext.buffer.push(character);
         }
-        if self.scope.skip_depth > 0 || self.scope.hidden_stack.last().copied().unwrap_or(false) {
+        if self.scope.skip_depth > 0 || self.scope.hidden.get() {
             return;
         }
         if let Some(state) = self.output.table_state.as_ref()
@@ -413,9 +460,7 @@ impl TextParser {
         self.scope.pending_boundary_space = false;
         self.paragraph.para_meta_emitted = false;
         self.output.result.push(character);
-        if let Some(flag) = self.scope.group_has_text.last_mut() {
-            *flag = true;
-        }
+        self.scope.group_text.mark();
     }
 
     fn finalize_table(&mut self) {
@@ -502,26 +547,26 @@ impl TextParser {
             tables: &mut self.output.tables,
             images: &mut self.output.images,
             suppress_picture: matches!(
-                self.scope.picture_groups.last().map(|group| group.role),
+                self.scope.pictures.role(),
                 Some(PictureRole::Fallback { suppress: true })
             ),
             ensure_table: &ensure_table,
             finalize_table,
             plain: self.output.plain,
-            group_has_text: &mut self.scope.group_has_text,
+            group_text: &mut self.scope.group_text,
             cur_heading_level: &mut self.paragraph.cur_heading_level,
             cur_list_level: &mut self.paragraph.cur_list_level,
             cur_list_id: &mut self.paragraph.cur_list_id,
             cur_ordered: &mut self.paragraph.cur_ordered,
             para_metas: &mut self.paragraph.para_metas,
             para_meta_emitted: &mut self.paragraph.para_meta_emitted,
-            uc_stack: &mut self.scope.uc_stack,
-            ansi_codepage_stack: &mut self.scope.ansi_codepage_stack,
+            uc: &mut self.scope.uc,
+            ansi_codepage: &mut self.scope.ansi_codepage,
             footnote_count: &mut self.destinations.footnote_count,
             pending_boundary_space: &mut self.scope.pending_boundary_space,
-            hidden_stack: &mut self.scope.hidden_stack,
+            hidden: &mut self.scope.hidden,
             fmt_tracker: &mut self.fmt_tracker,
-            font_id_stack: &mut self.scope.font_id_stack,
+            font_id: &mut self.scope.font_id,
             default_font_id: &mut self.scope.default_font_id,
         }
     }
@@ -577,7 +622,7 @@ impl TextParser {
             self.fields.fldinst_content.push(next_ch);
         }
         self.capture_auxiliary_character(next_ch);
-        if self.scope.skip_depth > 0 || self.scope.hidden_stack.last().copied().unwrap_or(false) {
+        if self.scope.skip_depth > 0 || self.scope.hidden.get() {
             return;
         }
         // Inside a table row the character belongs to the current cell, as a
@@ -598,9 +643,7 @@ impl TextParser {
         self.scope.pending_boundary_space = false;
         self.paragraph.para_meta_emitted = false;
         self.output.result.push(next_ch);
-        if let Some(flag) = self.scope.group_has_text.last_mut() {
-            *flag = true;
-        }
+        self.scope.group_text.mark();
     }
 
     fn handle_hex_escape(&mut self, chars: &mut Peekable<Chars<'_>>) {
@@ -613,7 +656,7 @@ impl TextParser {
         {
             self.append_hex_to_destinations(bytes.as_deref().unwrap_or_default());
         }
-        if self.scope.skip_depth > 0 || self.scope.hidden_stack.last().copied().unwrap_or(false) {
+        if self.scope.skip_depth > 0 || self.scope.hidden.get() {
             return;
         }
         let Some(bytes) = bytes.as_deref() else {
@@ -636,17 +679,15 @@ impl TextParser {
         self.scope.pending_boundary_space = false;
         self.paragraph.para_meta_emitted = false;
         self.output.result.push_str(&decoded);
-        if let Some(flag) = self.scope.group_has_text.last_mut() {
-            *flag = true;
-        }
+        self.scope.group_text.mark();
     }
 
     fn decode_ansi(&self, bytes: &[u8]) -> String {
         let codepage = resolve_decode_codepage(
-            &self.scope.font_id_stack,
+            self.scope.font_id.get(),
             self.scope.default_font_id,
             &self.scope.font_charsets,
-            &self.scope.ansi_codepage_stack,
+            self.scope.ansi_codepage.get(),
         );
         decode_ansi_bytes(bytes, codepage)
     }
@@ -684,11 +725,11 @@ impl TextParser {
         match word {
             "shppict" => {
                 self.scope.pending_primary = None;
-                if let Some(group) = self.scope.picture_groups.last_mut() {
-                    group.role = PictureRole::Primary;
-                    group.wrapper = Some(PictureWrapper::Primary);
-                    group.image_start = self.output.images.len();
-                }
+                self.scope.pictures.mark(PictureGroupState {
+                    role: PictureRole::Primary,
+                    wrapper: Some(PictureWrapper::Primary),
+                    image_start: self.output.images.len(),
+                });
             }
             "nonshppict" => {
                 let parent_depth = self.scope.group_depth - 1;
@@ -697,11 +738,11 @@ impl TextParser {
                     .pending_primary
                     .take()
                     .is_some_and(|primary| primary.parent_depth == parent_depth && primary.has_image);
-                if let Some(group) = self.scope.picture_groups.last_mut() {
-                    group.role = PictureRole::Fallback { suppress };
-                    group.wrapper = Some(PictureWrapper::Fallback);
-                    group.image_start = self.output.images.len();
-                }
+                self.scope.pictures.mark(PictureGroupState {
+                    role: PictureRole::Fallback { suppress },
+                    wrapper: Some(PictureWrapper::Fallback),
+                    image_start: self.output.images.len(),
+                });
             }
             _ => return false,
         }
@@ -789,25 +830,20 @@ impl TextParser {
     fn handle_skipped_control_word(&mut self, control_word: &str, param: Option<i32>, chars: &mut Peekable<Chars<'_>>) {
         match control_word {
             "uc" => {
-                if let Some(value) = param
-                    && let Some(uc) = self.scope.uc_stack.last_mut()
-                {
-                    *uc = value.max(0) as u8;
+                if let Some(value) = param {
+                    self.scope.uc.set(value.max(0) as u8);
                 }
             }
             "ansicpg" => {
                 if let Some(value) = param
                     && value > 0
-                    && let Some(codepage) = self.scope.ansi_codepage_stack.last_mut()
                 {
-                    *codepage = value as u32;
+                    self.scope.ansi_codepage.set(value as u32);
                 }
             }
             "f" => {
-                if let Some(value) = param
-                    && let Some(font_id) = self.scope.font_id_stack.last_mut()
-                {
-                    *font_id = Some(value.max(0) as u16);
+                if let Some(value) = param {
+                    self.scope.font_id.set(Some(value.max(0) as u16));
                 }
             }
             "deff" => {
@@ -844,7 +880,7 @@ impl TextParser {
         if let Some(character) = char::from_u32(code_u) {
             self.capture_auxiliary_character(character);
         }
-        let uc_count = self.scope.uc_stack.last().copied().unwrap_or(1);
+        let uc_count = self.scope.uc.get();
         for _ in 0..uc_count {
             if chars.peek().is_some_and(|next| !matches!(next, '\\' | '{' | '}')) {
                 chars.next();
@@ -863,12 +899,6 @@ fn parse_hex_escape_bytes(chars: &mut Peekable<Chars<'_>>) -> Option<Vec<u8>> {
         bytes.push(next_byte);
     }
     Some(bytes)
-}
-
-fn pop_scope<T>(stack: &mut Vec<T>) {
-    if stack.len() > 1 {
-        stack.pop();
-    }
 }
 
 fn ensure_table(table_state: &mut Option<TableState>) {
@@ -892,14 +922,26 @@ fn ensure_capture_separator(result: &mut String) {
 }
 
 /// Extract normalized text, table/image data and byte-aligned formatting from RTF. ~keep
-pub(crate) fn extract_text_from_rtf(
-    content: &str,
-    plain: bool,
-) -> (String, Vec<Table>, Vec<RtfImage>, Vec<ParagraphMeta>, RtfFormattingData) {
-    let mut parser = TextParser::new(content, plain);
-    parser.parse(content);
+#[cfg(test)]
+pub(crate) fn extract_text_from_rtf(content: &str, plain: bool) -> RtfText {
+    let room = room(usize::MAX);
+    let mut parser = TextParser::new(content, plain, &room);
+    parser.parse(content, &room);
     parser.finish(content)
 }
+
+/// [`extract_text_from_rtf`] whose group records (the values to restore at `}`, the groups that
+/// wrote text and the picture wrappers) fit in `room_bytes`; `None` when they do not.
+pub(crate) fn extract_text_within(content: &str, plain: bool, room_bytes: usize) -> Option<RtfText> {
+    let room = room(room_bytes);
+    let mut parser = TextParser::new(content, plain, &room);
+    parser.parse(content, &room);
+    room.get()?;
+    Some(parser.finish(content))
+}
+
+/// Text, tables, images, paragraph metadata and formatting of one RTF body pass.
+pub(crate) type RtfText = (String, Vec<Table>, Vec<RtfImage>, Vec<ParagraphMeta>, RtfFormattingData);
 
 #[cfg(test)]
 #[path = "text_extract_tests.rs"]

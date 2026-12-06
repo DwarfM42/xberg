@@ -84,6 +84,16 @@ pub enum Error {
     #[error("Stream decoding error: {0}")]
     DecompressionLimit(String),
 
+    /// The decoded bytes of one document ran past the work allowance opened with
+    /// [`xberg_document_budget::with_budget`].
+    #[error("Stream decoding error: {0}")]
+    DecodeWorkLimit(String),
+
+    /// The bytes one document holds at once ran past the holding allowance opened with
+    /// [`xberg_document_budget::with_budget`].
+    #[error("Stream decoding error: {0}")]
+    HoldingLimit(String),
+
     /// Encoding error (e.g., image encoding)
     #[error("Encoding error: {0}")]
     Encode(String),
@@ -136,6 +146,27 @@ pub enum Error {
     Type4Runtime(String),
 }
 
+impl From<xberg_document_budget::Overrun> for Error {
+    fn from(overrun: xberg_document_budget::Overrun) -> Self {
+        match overrun {
+            xberg_document_budget::Overrun::Work => Self::DecodeWorkLimit(overrun.to_string()),
+            xberg_document_budget::Overrun::Holding => Self::HoldingLimit(overrun.to_string()),
+        }
+    }
+}
+
+impl From<xberg_document_budget::GrowError> for Error {
+    /// A refused allocation is the environment's, so it stays an I/O error, never a limit.
+    fn from(error: xberg_document_budget::GrowError) -> Self {
+        match error {
+            xberg_document_budget::GrowError::Limit(overrun) => overrun.into(),
+            xberg_document_budget::GrowError::Alloc(error) => {
+                Self::Io(std::io::Error::new(std::io::ErrorKind::OutOfMemory, error))
+            }
+        }
+    }
+}
+
 impl Error {
     pub(crate) const fn telemetry_code(&self) -> &'static str {
         match self {
@@ -153,6 +184,8 @@ impl Error {
             Self::InvalidPdf(_) => "invalid_pdf",
             Self::Decode(_) => "decode_error",
             Self::DecompressionLimit(_) => "decompression_limit",
+            Self::DecodeWorkLimit(_) => "decode_work_limit",
+            Self::HoldingLimit(_) => "holding_limit",
             Self::Encode(_) => "encode_error",
             Self::UnsupportedFilter(_) => "unsupported_filter",
             Self::Font(_) => "font_error",

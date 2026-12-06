@@ -11208,7 +11208,6 @@ dependencies = [
  "resvg",
  "rmcp",
  "rmp-serde",
- "roxmltree 0.21.2",
  "rqrr-zeroize",
  "rusqlite",
  "safetensors 0.8.0",
@@ -11258,12 +11257,14 @@ dependencies = [
  "whatlang",
  "wiremock",
  "xberg-candle-ocr",
+ "xberg-document-budget",
  "xberg-gliner",
  "xberg-libheif",
  "xberg-libwpd",
  "xberg-native-pdf",
  "xberg-paddle-ocr",
  "xberg-pdfium-render",
+ "xberg-roxmltree",
  "xberg-tesseract",
  "yaml_serde",
  "zeroize",
@@ -11326,6 +11327,10 @@ dependencies = [
  "tracing",
  "xberg",
 ]
+
+[[package]]
+name = "xberg-document-budget"
+version = "1.4.0"
 
 [[package]]
 name = "xberg-ffi"
@@ -11452,6 +11457,7 @@ dependencies = [
  "unicode-normalization",
  "uuid",
  "weezl 0.2.1",
+ "xberg-document-budget",
 ]
 
 [[package]]
@@ -11534,6 +11540,15 @@ dependencies = [
  "tokio",
  "tracing",
  "xberg",
+]
+
+[[package]]
+name = "xberg-roxmltree"
+version = "0.21.2"
+dependencies = [
+ "memchr",
+ "roxmltree 0.21.2",
+ "xberg-document-budget",
 ]
 
 [[package]]

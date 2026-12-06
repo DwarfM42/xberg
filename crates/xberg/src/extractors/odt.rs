@@ -352,7 +352,7 @@ fn collect_region_text(node: roxmltree::Node) -> String {
 /// silently dropping the remaining images, matching how [`pre_extract_formulas`]
 /// aborts on budget exhaustion instead of truncating.
 pub(crate) fn pre_extract_images(
-    archive: &mut zip::ZipArchive<Cursor<Vec<u8>>>,
+    archive: &mut zip::ZipArchive<impl std::io::Read + std::io::Seek>,
 ) -> crate::error::Result<AHashMap<String, (Vec<u8>, String)>> {
     use std::io::Read;
 
@@ -405,23 +405,33 @@ pub(crate) fn pre_extract_images(
 /// formula (matching the OMML converter's untrusted-input handling); this
 /// aborts the whole extraction rather than silently truncating a formula.
 pub(crate) fn pre_extract_formulas(
-    archive: &mut zip::ZipArchive<Cursor<Vec<u8>>>,
+    archive: &mut zip::ZipArchive<impl std::io::Read + std::io::Seek>,
     budget: &mut SecurityBudget,
 ) -> crate::error::Result<AHashMap<String, String>> {
     use std::io::Read;
 
+    // A formula's text is part of the body, so a listed member that cannot be opened or read
+    // fails the extraction with its typed cause instead of losing that formula.
+    let fault = |name: &str, error| crate::error::zip_member_fault(name, error);
     let mut formulas = AHashMap::new();
-    let names: Vec<String> = (0..archive.len())
-        .filter_map(|i| archive.by_index(i).ok()?.name().ok().map(Cow::into_owned))
-        .collect();
+    let mut names = Vec::new();
+    for index in 0..archive.len() {
+        let entry = archive.by_index(index).map_err(|error| fault("an archive member", error))?;
+        names.push(entry.name().map_err(|error| fault("an archive member name", error))?.into_owned());
+    }
 
     for name in &names {
         if !name.ends_with("/content.xml") || name == "content.xml" {
             continue;
         }
-        if let Ok(file) = archive.by_name(name) {
-            let mut xml = String::new();
-            if file.take(MAX_ODT_MEMBER_SIZE).read_to_string(&mut xml).is_ok() && xml.contains("math") {
+        let file = match archive.by_name(name) {
+            Ok(file) => file,
+            Err(zip::result::ZipError::FileNotFound) => continue,
+            Err(error) => return Err(fault(name, error)),
+        };
+        {
+            let (xml, _held) = crate::extraction::office_metadata::read_xml_part(file.take(MAX_ODT_MEMBER_SIZE), name)?;
+            if xml.contains("math") {
                 let text = crate::extraction::mathml::convert_mathml_str_to_latex(&xml, budget)?;
                 if !text.is_empty() {
                     let dir = name.trim_end_matches("/content.xml");
@@ -720,21 +730,25 @@ fn handle_odt_frame(
 /// `budget` enforces hostile-input limits (iteration count, cumulative content
 /// size). Any limit violation is converted into `XbergError::Security` via `?`.
 fn build_internal_document(
-    archive: &mut zip::ZipArchive<Cursor<Vec<u8>>>,
+    archive: &mut zip::ZipArchive<impl std::io::Read + std::io::Seek>,
     budget: &mut SecurityBudget,
 ) -> crate::error::Result<InternalDocument> {
     ensure_content_is_not_encrypted(archive)?;
     let image_data = pre_extract_images(archive)?;
     let formula_data = pre_extract_formulas(archive, budget)?;
+    // styles.xml is read once, before content.xml, and only what the body needs is kept, so its
+    // tree is gone before the content tree is built.
+    // A content.xml failure outranks a styles.xml one, so this result waits until content.xml is read.
+    let styles = read_styles_part(archive);
 
-    let mut xml_content = String::new();
-
-    match archive.by_name("content.xml") {
+    // The text is charged while it lives, beside the tree built from it.
+    let (xml_content, _xml_held) = match archive.by_name("content.xml") {
         Ok(file) => {
             use std::io::Read;
-            file.take(MAX_ODT_MEMBER_SIZE)
-                .read_to_string(&mut xml_content)
-                .map_err(|e| crate::error::XbergError::parsing(format!("Failed to read content.xml: {}", e)))?;
+            crate::extraction::office_metadata::read_xml_part(file.take(MAX_ODT_MEMBER_SIZE), "content.xml")?
+        }
+        Err(error) if !matches!(error, zip::result::ZipError::FileNotFound) => {
+            return Err(crate::error::zip_member_fault("content.xml", error));
         }
         Err(_) => {
             // A ZIP without content.xml is not an ODF document at all (#112):
@@ -745,10 +759,11 @@ fn build_internal_document(
                 "ODT archive is missing content.xml; this is not a valid OpenDocument Text file",
             ));
         }
-    }
+    };
 
     let doc = Document::parse(&xml_content)
-        .map_err(|e| crate::error::XbergError::parsing(format!("Failed to parse content.xml: {}", e)))?;
+        .map_err(|e| crate::extraction::office_metadata::xml_tree_error("content.xml", e))?;
+    let styles = styles?;
 
     let root = doc.root_element();
     let style_map = build_style_map(root);
@@ -757,19 +772,8 @@ fn build_internal_document(
     // shared `office:styles` rather than content.xml's automatic-styles
     // (#104); merge them in without overriding a same-named style already
     // found in content.xml.
-    if let Ok(styles_file) = archive.by_name("styles.xml") {
-        use std::io::Read;
-        let mut styles_xml = String::new();
-        if styles_file
-            .take(MAX_ODT_MEMBER_SIZE)
-            .read_to_string(&mut styles_xml)
-            .is_ok()
-            && let Ok(styles_doc) = Document::parse(&styles_xml)
-        {
-            for (name, ordered) in build_list_style_map(styles_doc.root_element()) {
-                list_style_map.entry(name).or_insert(ordered);
-            }
-        }
+    for (name, ordered) in styles.list_styles {
+        list_style_map.entry(name).or_insert(ordered);
     }
     let mut builder = InternalDocumentBuilder::new("odt");
 
@@ -799,7 +803,7 @@ fn build_internal_document(
         }
     }
 
-    extract_odt_internal_headers_footers(archive, &mut builder);
+    push_headers_footers(styles.headers_footers, &mut builder);
 
     let mut internal_doc = builder.build();
 
@@ -808,20 +812,19 @@ fn build_internal_document(
     Ok(internal_doc)
 }
 
-fn ensure_content_is_not_encrypted(archive: &mut zip::ZipArchive<Cursor<Vec<u8>>>) -> crate::error::Result<()> {
+fn ensure_content_is_not_encrypted(archive: &mut zip::ZipArchive<impl std::io::Read + std::io::Seek>) -> crate::error::Result<()> {
     use std::io::Read;
 
-    let Ok(file) = archive.by_name("META-INF/manifest.xml") else {
-        return Ok(());
+    // An absent manifest says nothing about encryption; one that exists but cannot be read is
+    // the document's failure with its typed cause. A manifest that is not XML is left to the
+    // content read, which fails on encrypted content anyway.
+    let file = match archive.by_name("META-INF/manifest.xml") {
+        Ok(file) => file,
+        Err(zip::result::ZipError::FileNotFound) => return Ok(()),
+        Err(error) => return Err(crate::error::zip_member_fault("META-INF/manifest.xml", error)),
     };
-    let mut manifest_xml = String::new();
-    if file
-        .take(MAX_ODT_MEMBER_SIZE)
-        .read_to_string(&mut manifest_xml)
-        .is_err()
-    {
-        return Ok(());
-    }
+    let (manifest_xml, _held) =
+        crate::extraction::office_metadata::read_xml_part(file.take(MAX_ODT_MEMBER_SIZE), "META-INF/manifest.xml")?;
     let Ok(manifest) = Document::parse(&manifest_xml) else {
         return Ok(());
     };
@@ -1293,61 +1296,59 @@ fn build_internal_list(
     Ok(())
 }
 
-/// Extract headers and footers from styles.xml for InternalDocumentBuilder.
-fn extract_odt_internal_headers_footers(
-    archive: &mut zip::ZipArchive<Cursor<Vec<u8>>>,
+/// What the body takes from styles.xml: the named list styles, and the header and footer
+/// paragraphs in document order.
+struct StylesPart {
+    list_styles: AHashMap<String, bool>,
+    headers_footers: Vec<(crate::types::document_structure::ContentLayer, String)>,
+}
+
+/// Read styles.xml once. A missing member has neither list styles nor headers/footers. Its header
+/// and footer text is part of the body, so a styles.xml that exists but cannot be read is the
+/// document's failure with its typed cause (malformed, unsupported or a limit; otherwise the
+/// environment's), never a silent loss of that text.
+fn read_styles_part(archive: &mut zip::ZipArchive<impl std::io::Read + std::io::Seek>) -> crate::error::Result<StylesPart> {
+    use crate::extraction::office_metadata::{read_xml_part, xml_tree_error};
+    use crate::types::document_structure::ContentLayer;
+    use std::io::Read;
+
+    let mut part = StylesPart {
+        list_styles: AHashMap::new(),
+        headers_footers: Vec::new(),
+    };
+    let file = match archive.by_name("styles.xml") {
+        Ok(file) => file,
+        Err(zip::result::ZipError::FileNotFound) => return Ok(part),
+        Err(error) => return Err(crate::error::zip_member_fault("styles.xml", error)),
+    };
+    let (styles_xml, _styles_held) = read_xml_part(file.take(MAX_ODT_MEMBER_SIZE), "styles.xml")?;
+    let doc = Document::parse(&styles_xml).map_err(|error| xml_tree_error("styles.xml", error))?;
+
+    part.list_styles = build_list_style_map(doc.root_element());
+    for node in doc.root_element().descendants() {
+        let layer = match node.tag_name().name() {
+            "header" => ContentLayer::Header,
+            "footer" => ContentLayer::Footer,
+            _ => continue,
+        };
+        if let Some(text) = extract_node_text(node) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                part.headers_footers.push((layer, trimmed.to_string()));
+            }
+        }
+    }
+    Ok(part)
+}
+
+/// Append the header and footer paragraphs read from styles.xml after the body.
+fn push_headers_footers(
+    headers_footers: Vec<(crate::types::document_structure::ContentLayer, String)>,
     builder: &mut InternalDocumentBuilder,
 ) {
-    use crate::types::document_structure::ContentLayer;
-
-    let mut styles_xml = String::new();
-    if let Ok(file) = archive.by_name("styles.xml") {
-        use std::io::Read;
-        if file.take(MAX_ODT_MEMBER_SIZE).read_to_string(&mut styles_xml).is_err() {
-            // The member exists but could not be decoded: unlike a missing
-            // styles.xml (an ODT with no headers/footers at all, which is not a
-            // loss), this is a real document whose header/footer content is now
-            // unreadable (#171).
-            builder.add_warning(crate::core::diagnostics::warning(
-                ODT_WARNING_SOURCE,
-                "styles.xml could not be read as text; any headers and footers it defines were not extracted",
-            ));
-            return;
-        }
-    } else {
-        return;
-    }
-
-    let Ok(doc) = Document::parse(&styles_xml) else {
-        builder.add_warning(crate::core::diagnostics::warning(
-            ODT_WARNING_SOURCE,
-            "styles.xml could not be parsed as XML; any headers and footers it defines were not extracted",
-        ));
-        return;
-    };
-
-    for node in doc.root_element().descendants() {
-        match node.tag_name().name() {
-            "header" => {
-                if let Some(text) = extract_node_text(node) {
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() {
-                        let idx = builder.push_paragraph(trimmed, vec![], None, None);
-                        builder.set_layer(idx, ContentLayer::Header);
-                    }
-                }
-            }
-            "footer" => {
-                if let Some(text) = extract_node_text(node) {
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() {
-                        let idx = builder.push_paragraph(trimmed, vec![], None, None);
-                        builder.set_layer(idx, ContentLayer::Footer);
-                    }
-                }
-            }
-            _ => {}
-        }
+    for (layer, text) in headers_footers {
+        let idx = builder.push_paragraph(&text, vec![], None, None);
+        builder.set_layer(idx, layer);
     }
 }
 
@@ -1570,14 +1571,18 @@ const MAX_ODF_SPACE_RUN: usize = 256;
 
 /// Number of spaces a `text:s` element stands for: its `text:c` count, 1 when
 /// the attribute is absent or not a positive number, capped at
-/// [`MAX_ODF_SPACE_RUN`].
+/// [`MAX_ODF_SPACE_RUN`]. A count of digits too large for `usize` still asks
+/// for more than the cap. The one reading for text documents and presentations.
 fn odf_space_run(node: roxmltree::Node) -> usize {
-    node.attribute(("urn:oasis:names:tc:opendocument:xmlns:text:1.0", "c"))
+    let count = node
+        .attribute(("urn:oasis:names:tc:opendocument:xmlns:text:1.0", "c"))
         .or_else(|| node.attribute("text:c"))
-        .and_then(|count| count.trim().parse::<usize>().ok())
-        .filter(|&count| count > 0)
-        .unwrap_or(1)
-        .min(MAX_ODF_SPACE_RUN)
+        .map(|count| count.trim().parse::<usize>());
+    match count {
+        Some(Ok(count)) if count > 0 => count.min(MAX_ODF_SPACE_RUN),
+        Some(Err(error)) if *error.kind() == std::num::IntErrorKind::PosOverflow => MAX_ODF_SPACE_RUN,
+        _ => 1,
+    }
 }
 
 /// ODF pagination field elements whose cached display text must not be emitted
@@ -1837,13 +1842,13 @@ impl InternalDocumentExtractor for OdtExtractor {
         config: &ExtractionConfig,
     ) -> Result<InternalDocument> {
         tracing::debug!(format = "odt", size_bytes = content.len(), "extraction starting");
-        let content_owned = content.to_vec();
         let limits = config.security_limits.clone().unwrap_or_default();
 
-        let cursor = Cursor::new(content_owned.clone());
-        let mut archive = zip::ZipArchive::new(cursor)
+        // One validated archive over the borrowed input serves the body and `meta.xml`, so the
+        // metadata is read from the same checked handle, without copies of the input.
+        let mut archive = zip::ZipArchive::new(Cursor::new(content))
             .map_err(|e| crate::error::XbergError::parsing(format!("Failed to open ZIP archive: {}", e)))?;
-        ZipBombValidator::new(limits.clone()).validate(&mut archive)?;
+        ZipBombValidator::new(limits).validate(&mut archive)?;
 
         let mut budget = SecurityBudget::from_config(config);
         let mut doc = build_internal_document(&mut archive, &mut budget)?;
@@ -1851,17 +1856,7 @@ impl InternalDocumentExtractor for OdtExtractor {
 
         let mut metadata_map = AHashMap::new();
 
-        let meta_cursor = Cursor::new(content_owned);
-        let mut meta_archive = zip::ZipArchive::new(meta_cursor).map_err(|e| {
-            crate::error::XbergError::parsing(format!("Failed to open ZIP archive for metadata: {}", e))
-        })?;
-        // The metadata archive is a second, independent `ZipArchive::new` over the
-        // same bytes (not a reused handle), so it needs its own validation call --
-        // otherwise `meta.xml` below would be read from an archive nothing ever
-        // checked, exactly the gap DOCX has at `extractors/docx.rs:913`. ~keep
-        ZipBombValidator::new(limits).validate(&mut meta_archive)?;
-
-        if let Ok(odt_props) = office_metadata::extract_odt_properties(&mut meta_archive) {
+        if let Ok(odt_props) = office_metadata::extract_odt_properties(&mut archive) {
             if let Some(title) = odt_props.title {
                 metadata_map.insert(Cow::Borrowed("title"), serde_json::Value::String(title));
             }
@@ -2020,7 +2015,7 @@ impl InternalDocumentExtractor for OdtExtractor {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[tokio::test]
@@ -2668,6 +2663,49 @@ mod tests {
         xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
         xmlns:xlink="http://www.w3.org/1999/xlink""#;
 
+    /// The XML text and tree of content.xml and styles.xml are charged to the holding allowance
+    /// while they live. At the smallest admitting allowance the body is the unlimited one; one byte
+    /// less is the document's size limit (not a header/footer omission), and `=` in the text does
+    /// not raise what the document needs.
+    #[test]
+    fn odf_parts_are_charged_and_past_the_allowance_are_a_size_limit() {
+        let styles_xml = format!(
+            r#"<office:document-styles {CONTENT_XML_NAMESPACES}><office:master-styles><style:master-page><style:header><text:p>Head line</text:p></style:header></style:master-page></office:master-styles></office:document-styles>"#
+        );
+        let content = |body: &str| {
+            format!(r#"<office:document-content {CONTENT_XML_NAMESPACES}><office:body><office:text><text:p>{body}</text:p></office:text></office:body></office:document-content>"#)
+        };
+        let texts = |doc: &InternalDocument| doc.elements.iter().map(|e| e.text.clone()).collect::<Vec<_>>();
+        let run = |archive: &mut zip::ZipArchive<Cursor<Vec<u8>>>, holding: Option<u64>| {
+            let mut budget = SecurityBudget::from_config(&ExtractionConfig::default());
+            xberg_document_budget::with_budget(None, holding, || build_internal_document(archive, &mut budget))
+        };
+        let smallest = |archive: &mut zip::ZipArchive<Cursor<Vec<u8>>>| {
+            let (mut low, mut high) = (0u64, 1u64 << 26);
+            while low < high {
+                let mid = (low + high) / 2;
+                match run(archive, Some(mid)) {
+                    (Ok(_), None) => high = mid,
+                    _ => low = mid + 1,
+                }
+            }
+            low
+        };
+
+        let mut plain = build_odt_zip(&[("content.xml", &content(&"word ".repeat(2000))), ("styles.xml", &styles_xml)]);
+        let unlimited = texts(&run(&mut plain, None).0.unwrap());
+        assert!(unlimited.iter().any(|t| t == "Head line"), "{unlimited:?}");
+        let needed = smallest(&mut plain);
+        assert_eq!(texts(&run(&mut plain, Some(needed)).0.unwrap()), unlimited);
+        let (short, overrun) = run(&mut plain, Some(needed - 1));
+        assert_eq!(overrun, Some(xberg_document_budget::Overrun::Holding));
+        let error = short.expect_err("one byte short of the parts held at once");
+        assert_eq!(error.failure_cause(), crate::error::FailureCause::SizeLimit, "{error}");
+
+        let mut equals = build_odt_zip(&[("content.xml", &content(&"a=b ".repeat(2500))), ("styles.xml", &styles_xml)]);
+        assert_eq!(smallest(&mut equals), needed, "same length of text, `=` instead of letters");
+    }
+
     fn odt_warnings(doc: &InternalDocument) -> Vec<String> {
         doc.processing_warnings
             .iter()
@@ -2800,27 +2838,38 @@ mod tests {
         );
     }
 
-    /// #171: `styles.xml` present but not parseable as XML must warn instead of
-    /// silently returning no headers/footers, which is indistinguishable from a
-    /// document that genuinely has none.
+    /// #171: header and footer text lives in `styles.xml`, so one that is present but cannot be
+    /// read (not XML, not UTF-8) fails the extraction as malformed instead of dropping that
+    /// text, which would be indistinguishable from a document that genuinely has none.
     #[tokio::test]
-    async fn should_warn_when_odt_styles_xml_is_unparseable() {
+    async fn should_reject_an_odt_whose_styles_xml_cannot_be_read() {
         let content_xml = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <office:document-content {CONTENT_XML_NAMESPACES}>
   <office:body><office:text><text:p>Body</text:p></office:text></office:body>
 </office:document-content>"#
         );
-        let mut archive = build_odt_zip(&[("content.xml", &content_xml), ("styles.xml", "<not valid xml")]);
+        for styles in ["<not valid xml", "\u{0}"] {
+            let mut archive = build_odt_zip(&[("content.xml", &content_xml), ("styles.xml", styles)]);
+            let mut budget = SecurityBudget::from_config(&ExtractionConfig::default());
+            let error = build_internal_document(&mut archive, &mut budget).expect_err("styles.xml is unreadable");
+            assert_eq!(error.failure_cause(), crate::error::FailureCause::Malformed, "{error}");
+        }
+        let mut bytes = Vec::new();
+        {
+            use std::io::Write;
+            let mut zip = zip::ZipWriter::new(Cursor::new(&mut bytes));
+            let options = zip::write::FileOptions::<()>::default().compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file("content.xml", options).unwrap();
+            zip.write_all(content_xml.as_bytes()).unwrap();
+            zip.start_file("styles.xml", options).unwrap();
+            zip.write_all(&[0xff, 0xfe, b'<', b'a', b'/', b'>']).unwrap();
+            zip.finish().unwrap();
+        }
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
         let mut budget = SecurityBudget::from_config(&ExtractionConfig::default());
-        let doc = build_internal_document(&mut archive, &mut budget).expect("extraction should succeed");
-
-        let warnings = odt_warnings(&doc);
-        assert_eq!(warnings.len(), 1, "expected exactly one odt warning, got {warnings:?}");
-        assert!(
-            warnings[0].contains("styles.xml could not be parsed as XML"),
-            "warning must name the styles.xml parse failure, got {warnings:?}"
-        );
+        let error = build_internal_document(&mut archive, &mut budget).expect_err("styles.xml is not UTF-8");
+        assert_eq!(error.failure_cause(), crate::error::FailureCause::Malformed, "{error}");
     }
 
     /// A missing `styles.xml` is a normal ODT with no headers/footers, not a
@@ -2972,6 +3021,65 @@ mod tests {
             let xml = format!("<text:s {NS} {attribute}/>");
             let doc = roxmltree::Document::parse(&xml).unwrap();
             assert_eq!(odf_space_run(doc.root_element()), expected, "for {attribute:?}");
+        }
+    }
+
+    /// `text:c` values and the spaces they stand for: a count up to 256 is exact, a larger one
+    /// (also one past `usize`) is 256, and a value that is not a positive number is one space.
+    pub(crate) const SPACE_RUN_CASES: &[(&str, usize)] = &[
+        ("255", 255),
+        ("256", 256),
+        ("257", 256),
+        ("+7", 7),
+        ("007", 7),
+        (" 9 ", 9),
+        ("0", 1),
+        ("-0", 1),
+        ("-3", 1),
+        ("x", 1),
+        ("", 1),
+        ("+", 1),
+        ("1e3", 1),
+        ("18446744073709551616", 256),
+        (" +000340282366920938463463374607431768211456 ", 256),
+        ("-18446744073709551616", 1),
+    ];
+
+    /// styles.xml is read before content.xml, but a broken content.xml still decides the result.
+    #[test]
+    fn test_content_failure_outranks_a_broken_styles_xml() {
+        let mut budget = SecurityBudget::with_defaults();
+        let mut missing = build_odt_zip(&[("styles.xml", "<broken")]);
+        let error = build_internal_document(&mut missing, &mut budget).expect_err("no content.xml");
+        assert!(error.to_string().contains("missing content.xml"), "{error}");
+        let mut unparseable = build_odt_zip(&[("styles.xml", "<broken"), ("content.xml", "<also broken")]);
+        let error = build_internal_document(&mut unparseable, &mut budget).expect_err("bad content.xml");
+        assert!(error.to_string().contains("Failed to parse content.xml"), "{error}");
+    }
+
+    /// The same `text:c` reading reaches a paragraph and a table cell of a text document.
+    #[test]
+    fn test_space_run_counts_in_paragraphs_and_cells() {
+        for &(count, spaces) in SPACE_RUN_CASES {
+            let run = format!(r#"A<text:s text:c="{count}"/>B"#);
+            let content = format!(
+                r#"<office:document-content {CONTENT_XML_NAMESPACES}><office:body><office:text>
+<text:p>{run}</text:p>
+<table:table table:name="T"><table:table-column/><table:table-row><table:table-cell><text:p>{run}</text:p></table:table-cell></table:table-row></table:table>
+</office:text></office:body></office:document-content>"#
+            );
+            let mut archive = build_odt_zip(&[("content.xml", &content)]);
+            let mut budget = SecurityBudget::with_defaults();
+            let doc = build_internal_document(&mut archive, &mut budget).expect("extracts");
+            let expected = format!("A{}B", " ".repeat(spaces));
+            assert!(
+                doc.elements.iter().any(|e| e.text == expected),
+                "paragraph for text:c={count:?}"
+            );
+            assert!(
+                doc.tables.iter().any(|t| t.cells.iter().flatten().any(|c| *c == expected)),
+                "cell for text:c={count:?}"
+            );
         }
     }
 }

@@ -3,7 +3,8 @@
 //! pass in [`super::text_extract`].
 
 use super::{
-    FldrsltCloseState, RtfFormattingData, RtfFormattingSpan, close_fldinst_group, close_fldrslt_group,
+    FldrsltCloseState, GroupText, Room, RtfFormattingData, RtfFormattingSpan, Scoped, close_fldinst_group,
+    close_fldrslt_group, room,
     consume_adjacent_hex_escape, parse_font_charset_table, parse_rtf_color_table, resolve_decode_codepage,
 };
 use crate::extractors::rtf::encoding::{decode_ansi_bytes, parse_hex_byte, parse_rtf_control_word};
@@ -13,7 +14,7 @@ use std::collections::HashMap;
 use std::iter::Peekable;
 use std::str::Chars;
 
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct FmtState {
     bold: bool,
     italic: bool,
@@ -22,48 +23,44 @@ struct FmtState {
     color_idx: u16,
 }
 
-#[derive(Default)]
 struct FormattingSpans {
     spans: Vec<RtfFormattingSpan>,
     span_start: usize,
     text_offset: usize,
-    fmt: FmtState,
-    stack: Vec<FmtState>,
+    fmt: Scoped<FmtState>,
 }
 
 impl FormattingSpans {
     fn close_span(&mut self) {
         if self.text_offset > self.span_start {
+            let fmt = self.fmt.get();
             self.spans.push(RtfFormattingSpan {
                 start: self.span_start,
                 end: self.text_offset,
-                bold: self.fmt.bold,
-                italic: self.fmt.italic,
-                underline: self.fmt.underline,
-                strikethrough: self.fmt.strikethrough,
-                color_index: self.fmt.color_idx,
+                bold: fmt.bold,
+                italic: fmt.italic,
+                underline: fmt.underline,
+                strikethrough: fmt.strikethrough,
+                color_index: fmt.color_idx,
             });
         }
         self.span_start = self.text_offset;
     }
 
     fn restore(&mut self) {
-        if let Some(parent) = self.stack.pop()
-            && self.fmt != parent
-        {
+        if self.fmt.restored().is_some_and(|parent| parent != self.fmt.get()) {
             self.close_span();
-            self.fmt = parent;
         }
+        self.fmt.close();
     }
 }
 
-#[derive(Default)]
 struct FormattingScope {
     font_charsets: HashMap<u16, u32>,
-    ansi_codepage_stack: Vec<u32>,
-    font_id_stack: Vec<Option<u16>>,
+    ansi_codepage: Scoped<u32>,
+    font_id: Scoped<Option<u16>>,
     default_font_id: Option<u16>,
-    group_has_text: Vec<bool>,
+    group_text: GroupText,
     pending_boundary_space: bool,
     expect_destination: bool,
     ignorable_pending: bool,
@@ -113,7 +110,6 @@ struct TextCapture {
     text: String,
 }
 
-#[derive(Default)]
 struct FormattingParser {
     formatting: FormattingSpans,
     scope: FormattingScope,
@@ -152,19 +148,34 @@ const SKIP_DESTINATIONS: &[&str] = &[
 ];
 
 impl FormattingParser {
-    fn new(content: &str) -> Self {
+    fn new(content: &str, room: &Room) -> Self {
         Self {
+            formatting: FormattingSpans {
+                spans: Vec::new(),
+                span_start: 0,
+                text_offset: 0,
+                fmt: Scoped::new(FmtState::default(), room),
+            },
             scope: FormattingScope {
                 font_charsets: parse_font_charset_table(content),
-                ansi_codepage_stack: vec![1252],
-                font_id_stack: vec![None],
-                ..Default::default()
+                ansi_codepage: Scoped::new(1252, room),
+                font_id: Scoped::new(None, room),
+                default_font_id: None,
+                group_text: GroupText::new(room),
+                pending_boundary_space: false,
+                expect_destination: false,
+                ignorable_pending: false,
+                group_depth: 0,
+                skip_depth: 0,
             },
-            ..Default::default()
+            fields: FieldCapture::default(),
+            header: TextCapture::default(),
+            footer: TextCapture::default(),
         }
     }
 
-    fn parse(&mut self, content: &str) {
+    /// Parse `content`, stopping at the first group record `room` cannot pay for.
+    fn parse(&mut self, content: &str, room: &Room) {
         let mut chars = content.chars().peekable();
         while let Some(character) = chars.next() {
             match character {
@@ -175,8 +186,11 @@ impl FormattingParser {
                 ' ' | '\t' => self.handle_whitespace(),
                 _ => self.handle_text(character),
             }
+            if room.get().is_none() {
+                return;
+            }
         }
-        if self.formatting.fmt != FmtState::default() {
+        if self.formatting.fmt.get() != FmtState::default() {
             self.formatting.close_span();
         }
     }
@@ -184,25 +198,19 @@ impl FormattingParser {
     fn open_group(&mut self) {
         self.scope.group_depth += 1;
         self.scope.expect_destination = true;
-        self.formatting.stack.push(self.formatting.fmt.clone());
-        self.scope.group_has_text.push(false);
+        self.formatting.fmt.open();
+        self.scope.group_text.open();
         self.scope.pending_boundary_space = false;
-        let codepage = self.scope.ansi_codepage_stack.last().copied().unwrap_or(1252);
-        self.scope.ansi_codepage_stack.push(codepage);
-        let font = self.scope.font_id_stack.last().copied().flatten();
-        self.scope.font_id_stack.push(font);
+        self.scope.ansi_codepage.open();
+        self.scope.font_id.open();
     }
 
     fn close_group(&mut self) {
         self.scope.group_depth -= 1;
         self.scope.expect_destination = false;
         self.scope.ignorable_pending = false;
-        if self.scope.ansi_codepage_stack.len() > 1 {
-            self.scope.ansi_codepage_stack.pop();
-        }
-        if self.scope.font_id_stack.len() > 1 {
-            self.scope.font_id_stack.pop();
-        }
+        self.scope.ansi_codepage.close();
+        self.scope.font_id.close();
         self.formatting.restore();
         if self.scope.skip_depth > 0 && self.scope.group_depth < self.scope.skip_depth {
             self.scope.skip_depth = 0;
@@ -215,7 +223,7 @@ impl FormattingParser {
         }
         self.fields
             .close_group(self.scope.group_depth, self.formatting.text_offset);
-        let produced_text = self.scope.group_has_text.pop().unwrap_or(false);
+        let produced_text = self.scope.group_text.close();
         if produced_text && self.scope.skip_depth == 0 {
             self.scope.pending_boundary_space = true;
         }
@@ -230,9 +238,7 @@ impl FormattingParser {
         }
         if self.formatting.text_offset > 0 {
             self.formatting.text_offset += 1;
-            if let Some(flag) = self.scope.group_has_text.last_mut() {
-                *flag = true;
-            }
+            self.scope.group_text.mark();
         }
     }
 
@@ -246,9 +252,7 @@ impl FormattingParser {
         }
         self.add_boundary_space();
         self.formatting.text_offset += character.len_utf8();
-        if let Some(flag) = self.scope.group_has_text.last_mut() {
-            *flag = true;
-        }
+        self.scope.group_text.mark();
         if self.header.active {
             self.header.text.push(character);
         }
@@ -291,9 +295,7 @@ impl FormattingParser {
         }
         self.add_boundary_space();
         self.formatting.text_offset += next_ch.len_utf8();
-        if let Some(flag) = self.scope.group_has_text.last_mut() {
-            *flag = true;
-        }
+        self.scope.group_text.mark();
         if self.header.active {
             self.header.text.push(next_ch);
         }
@@ -313,17 +315,15 @@ impl FormattingParser {
             return;
         };
         let codepage = resolve_decode_codepage(
-            &self.scope.font_id_stack,
+            self.scope.font_id.get(),
             self.scope.default_font_id,
             &self.scope.font_charsets,
-            &self.scope.ansi_codepage_stack,
+            self.scope.ansi_codepage.get(),
         );
         let decoded = decode_ansi_bytes(bytes, codepage);
         self.add_boundary_space();
         self.formatting.text_offset += decoded.len();
-        if let Some(flag) = self.scope.group_has_text.last_mut() {
-            *flag = true;
-        }
+        self.scope.group_text.mark();
     }
 
     fn add_boundary_space(&mut self) {
@@ -392,16 +392,13 @@ impl FormattingParser {
             "ansicpg" => {
                 if let Some(value) = param
                     && value > 0
-                    && let Some(codepage) = self.scope.ansi_codepage_stack.last_mut()
                 {
-                    *codepage = value as u32;
+                    self.scope.ansi_codepage.set(value as u32);
                 }
             }
             "f" => {
-                if let Some(value) = param
-                    && let Some(font_id) = self.scope.font_id_stack.last_mut()
-                {
-                    *font_id = Some(value.max(0) as u16);
+                if let Some(value) = param {
+                    self.scope.font_id.set(Some(value.max(0) as u16));
                 }
             }
             "deff" => {
@@ -414,7 +411,7 @@ impl FormattingParser {
     }
 
     fn update_format(&mut self, word: &str, param: Option<i32>) -> bool {
-        let mut next = self.formatting.fmt.clone();
+        let mut next = self.formatting.fmt.get();
         match word {
             "b" => next.bold = param.unwrap_or(1) != 0,
             "i" => next.italic = param.unwrap_or(1) != 0,
@@ -425,9 +422,9 @@ impl FormattingParser {
             "plain" => next = FmtState::default(),
             _ => return false,
         }
-        if self.formatting.fmt != next {
+        if self.formatting.fmt.get() != next {
             self.formatting.close_span();
-            self.formatting.fmt = next;
+            self.formatting.fmt.set(next);
         }
         true
     }
@@ -502,9 +499,21 @@ fn parse_hex_escape_bytes(chars: &mut Peekable<Chars<'_>>) -> Option<Vec<u8>> {
 /// Extract formatting metadata from RTF content.
 ///
 /// Counts UTF-8 bytes with the same scoped codepages as the text pass. ~keep
+#[cfg(test)]
 pub(crate) fn extract_rtf_formatting(content: &str) -> RtfFormattingData {
-    let mut parser = FormattingParser::new(content);
-    parser.parse(content);
+    parse_formatting(content, &room(usize::MAX))
+}
+
+/// [`extract_rtf_formatting`] whose group records fit in `room_bytes`; `None` when they do not.
+pub(crate) fn formatting_within(content: &str, room_bytes: usize) -> Option<RtfFormattingData> {
+    let room = room(room_bytes);
+    let formatting = parse_formatting(content, &room);
+    room.get().map(|_| formatting)
+}
+
+fn parse_formatting(content: &str, room: &Room) -> RtfFormattingData {
+    let mut parser = FormattingParser::new(content, room);
+    parser.parse(content, room);
     RtfFormattingData {
         spans: parser.formatting.spans,
         color_table: parse_rtf_color_table(content),

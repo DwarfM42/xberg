@@ -55,15 +55,36 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
+/// An overrun of the document's allowance met by the native PDF engine, kept as its typed source.
+pub(crate) fn native_budget_error(overrun: xberg_document_budget::Overrun) -> XbergError {
+    let error = xberg_native_pdf::Error::from(overrun);
+    XbergError::Parsing {
+        message: format!("xberg_native_pdf: {error}"),
+        source: Some(Box::new(error)),
+    }
+}
+
+/// The source a native reader keeps: the shared input itself when `content` is it (no copy, no
+/// charge, as the input is already charged), otherwise a copy charged before it is made.
+pub(crate) fn native_source(content: &[u8]) -> Result<(bytes::Bytes, xberg_document_budget::Held)> {
+    if let Some(shared) = crate::core::runtime::shared_source(content) {
+        return Ok((shared, xberg_document_budget::Held::none()));
+    }
+    let held = xberg_document_budget::Held::new(content.len() as u64).map_err(native_budget_error)?;
+    Ok((bytes::Bytes::from(content.to_vec()), held))
+}
+
 /// Wraps a [`xberg_native_pdf::PdfDocument`] with convenient constructors that map
 /// xberg_native_pdf errors into [`XbergError::Parsing`].
 pub(crate) struct NativeDocument {
     pub doc: xberg_native_pdf::PdfDocument,
+    /// The charge of the source copy `doc` owns.
+    _source: xberg_document_budget::Held,
 }
 
 impl NativeDocument {
     /// Open a PDF from in-memory bytes with no password. Test-only convenience;
-    /// production opens through `open_bytes_with_passwords` so configured
+    /// production opens through `open_owned` so configured
     /// passwords are always consulted.
     #[cfg(test)]
     pub(crate) fn open_bytes(bytes: &[u8]) -> Result<Self> {
@@ -80,9 +101,20 @@ impl NativeDocument {
     /// Each candidate is tried in order; the first that authenticates wins. If
     /// the document is encrypted and none work, an error is returned rather than
     /// silently yielding empty text.
+    #[cfg(test)]
     pub(crate) fn open_bytes_with_passwords(bytes: &[u8], passwords: &[String]) -> Result<Self> {
+        let (data, source) = native_source(bytes)?;
+        Self::open_owned(data, source, passwords)
+    }
+
+    /// Open a PDF over `data` with its charge `source` (none when `data` is the shared input).
+    pub(crate) fn open_owned(
+        data: bytes::Bytes,
+        source: xberg_document_budget::Held,
+        passwords: &[String],
+    ) -> Result<Self> {
         // The native error stays the typed source so a caller can tell syntax, limits and passwords apart.
-        let doc = xberg_native_pdf::PdfDocument::from_bytes(bytes.to_vec()).map_err(|e| XbergError::Parsing {
+        let doc = xberg_native_pdf::PdfDocument::from_shared(data).map_err(|e| XbergError::Parsing {
             message: format!("xberg_native_pdf: failed to load bytes: {e}"),
             source: Some(Box::new(e)),
         })?;
@@ -115,6 +147,11 @@ impl NativeDocument {
             }
         }
 
-        Ok(Self { doc })
+        Ok(Self { doc, _source: source })
+    }
+
+    /// Close the document and give back its source bytes with their charge, uncopied.
+    pub(crate) fn into_source(mut self) -> (bytes::Bytes, xberg_document_budget::Held) {
+        (std::mem::take(&mut self.doc.source_bytes), std::mem::take(&mut self._source))
     }
 }

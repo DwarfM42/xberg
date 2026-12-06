@@ -563,7 +563,7 @@ fn test_bookmark_hyperlink_end_to_end() {
 {\field{\*\fldinst { HYPERLINK  \\l "bookmark_1" }}{\fldrslt{click me}}}
 \par
 }"#;
-    let doc = RtfExtractor::build_internal_document(rtf_content, true);
+    let doc = RtfExtractor::build_internal_document(extract_text_from_rtf(rtf_content, true), extract_rtf_formatting(rtf_content));
     for elem in &doc.elements {
         for ann in &elem.annotations {
             if let crate::types::document_structure::AnnotationKind::Link { ref url, .. } = ann.kind {
@@ -589,7 +589,7 @@ fn test_bookmark_hyperlink_rendered_markdown() {
 {\field{\*\fldinst { HYPERLINK  \\l "bookmark_1" }}{\fldrslt{click me}}}
 \par
 }"#;
-    let doc = RtfExtractor::build_internal_document(rtf_content, false);
+    let doc = RtfExtractor::build_internal_document(extract_text_from_rtf(rtf_content, false), extract_rtf_formatting(rtf_content));
     let rendered = crate::rendering::render_markdown(&doc);
     assert!(
         rendered.contains("[click me](#bookmark_1)"),
@@ -667,4 +667,38 @@ fn test_listtext_ignorable_ordered_detection() {
         "Should have ordered list items with \\* prefix, metas: {:?}",
         metas
     );
+}
+
+/// Groups that change nothing are free: 300 of them around one word need only the record of the
+/// one group that wrote text, in both passes.
+#[test]
+fn unchanged_groups_take_no_room() {
+    let rtf = format!("{{\\rtf1 {}A{} B}}", "{".repeat(300), "}".repeat(300));
+    let one_record_vec = 4 * std::mem::size_of::<usize>();
+    let bounded = parser::extract_text_within(&rtf, true, one_record_vec).expect("fits in one record vector");
+    assert_eq!(bounded.0, extract_text_from_rtf(&rtf, true).0);
+    assert!(parser::formatting_within(&rtf, one_record_vec).is_some());
+    assert!(parser::extract_text_within(&rtf, true, 0).is_none(), "the written group needs a record");
+}
+
+/// Groups that each change the formatting hold one record apiece, and a document whose records do
+/// not fit the content limit is a typed size rejection rather than an unbounded stack.
+#[tokio::test]
+async fn changed_groups_beyond_the_content_limit_are_a_size_rejection() {
+    // Each level flips bold, so each of the 100 levels records the value its `}` restores.
+    let rtf = format!("{{\\rtf1 {}x{}}}", "{\\b {\\b0 ".repeat(50), "}".repeat(100));
+    assert!(parser::extract_text_within(&rtf, true, 1024).is_none());
+    assert!(parser::extract_text_within(&rtf, true, 4096).is_some());
+    assert!(parser::formatting_within(&rtf, 1024).is_none());
+
+    let mut config = ExtractionConfig::default();
+    config.security_limits = Some(SecurityLimits {
+        max_content_size: 1024,
+        ..SecurityLimits::default()
+    });
+    let error = RtfExtractor::new()
+        .extract_content(rtf.as_bytes(), "application/rtf", &config)
+        .await
+        .expect_err("records over the limit");
+    assert_eq!(error.failure_cause(), crate::error::FailureCause::SizeLimit);
 }

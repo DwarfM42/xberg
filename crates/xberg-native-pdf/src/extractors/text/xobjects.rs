@@ -321,10 +321,12 @@ impl<'doc> TextExtractor<'doc> {
                 self.xobject_decode_count += 1;
                 let cached_stream = { doc.xobject_stream_cache.lock().unwrap().get(&xobject_ref).cloned() };
                 let stream_data = if let Some(cached) = cached_stream {
-                    cached.as_ref().clone()
+                    cached
                 } else {
                     match doc.decode_stream_with_encryption(&xobject, xobject_ref) {
                         Ok(data) => {
+                            // The cache and this call share one buffer; a hit borrows it without a copy.
+                            let data = std::sync::Arc::new(doc.hold_decoded(data)?);
                             const MAX_STREAM_CACHE_BYTES: usize = 50 * 1024 * 1024;
                             let current = doc
                                 .xobject_stream_cache_bytes
@@ -335,7 +337,7 @@ impl<'doc> TextExtractor<'doc> {
                                 doc.xobject_stream_cache
                                     .lock()
                                     .unwrap()
-                                    .insert(xobject_ref, std::sync::Arc::new(data.clone()));
+                                    .insert(xobject_ref, std::sync::Arc::clone(&data));
                             }
                             data
                         }

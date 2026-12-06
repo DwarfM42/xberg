@@ -17,6 +17,33 @@ use once_cell::sync::OnceCell;
 
 std::thread_local! {
     static INLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SOURCE: std::cell::RefCell<Option<bytes::Bytes>> = const { std::cell::RefCell::new(None) };
+}
+
+/// While alive, the bytes input being extracted on this thread can be shared by a reader that
+/// needs to own it (see [`shared_source`]) instead of being copied; dropping it restores the
+/// previous input.
+pub(crate) struct SourceScope(Option<bytes::Bytes>);
+
+pub(crate) fn share_source(source: &bytes::Bytes) -> SourceScope {
+    SourceScope(SOURCE.with(|cell| cell.replace(Some(source.clone()))))
+}
+
+impl Drop for SourceScope {
+    fn drop(&mut self) {
+        SOURCE.with(|cell| *cell.borrow_mut() = self.0.take());
+    }
+}
+
+/// The shared input when `content` is exactly it (same bytes in place), so a reader can keep it
+/// without a copy; `None` for anything else, which the caller then copies.
+pub(crate) fn shared_source(content: &[u8]) -> Option<bytes::Bytes> {
+    SOURCE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .filter(|source| source.as_ptr_range() == content.as_ptr_range())
+            .cloned()
+    })
 }
 
 /// True while this thread runs [`crate::Engine::extract_bytes_inline`]. Blocking work then runs in place and

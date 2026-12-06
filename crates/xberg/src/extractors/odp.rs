@@ -125,20 +125,21 @@ fn enforce_slide_limit(slide_count: usize, max_pages: Option<usize>) -> Result<(
 /// Parse an ODP `content.xml` into an [`InternalDocument`], emitting one slide
 /// marker per `draw:page` followed by that slide's text, tables, and images.
 fn build_internal_document(
-    archive: &mut zip::ZipArchive<Cursor<Vec<u8>>>,
+    archive: &mut zip::ZipArchive<impl std::io::Read + std::io::Seek>,
     budget: &mut SecurityBudget,
     max_pages: Option<usize>,
 ) -> crate::error::Result<InternalDocument> {
     let image_data = pre_extract_images(archive)?;
     let formula_data = pre_extract_formulas(archive, budget)?;
 
-    let mut xml_content = String::new();
-    match archive.by_name("content.xml") {
+    // The text is charged while it lives, beside the tree built from it.
+    let (xml_content, _xml_held) = match archive.by_name("content.xml") {
         Ok(file) => {
             use std::io::Read;
-            file.take(MAX_ODT_MEMBER_SIZE)
-                .read_to_string(&mut xml_content)
-                .map_err(|e| crate::error::XbergError::parsing(format!("Failed to read content.xml: {}", e)))?;
+            crate::extraction::office_metadata::read_xml_part(file.take(MAX_ODT_MEMBER_SIZE), "content.xml")?
+        }
+        Err(error) if !matches!(error, zip::result::ZipError::FileNotFound) => {
+            return Err(crate::error::zip_member_fault("content.xml", error));
         }
         Err(_) => {
             // Same defect as ODT's (#112), in the sibling extractor: a ZIP without
@@ -149,10 +150,10 @@ fn build_internal_document(
                 "ODP archive is missing content.xml; this is not a valid OpenDocument Presentation file",
             ));
         }
-    }
+    };
 
     let doc = Document::parse(&xml_content)
-        .map_err(|e| crate::error::XbergError::parsing(format!("Failed to parse content.xml: {}", e)))?;
+        .map_err(|e| crate::extraction::office_metadata::xml_tree_error("content.xml", e))?;
 
     let root = doc.root_element();
     enforce_slide_limit(count_odp_slides(root), max_pages)?;
@@ -214,7 +215,7 @@ fn build_internal_document(
         }
     }
 
-    extract_odp_master_page_text(archive, &mut builder);
+    extract_odp_master_page_text(archive, &mut builder)?;
 
     Ok(builder.build())
 }
@@ -332,19 +333,25 @@ fn extract_odp_notes_text(notes: roxmltree::Node) -> Option<String> {
 /// (#116) — slide masters commonly carry footer/placeholder text applied to
 /// every slide that uses them, which was previously never visited by this
 /// extractor.
-fn extract_odp_master_page_text(archive: &mut zip::ZipArchive<Cursor<Vec<u8>>>, builder: &mut InternalDocumentBuilder) {
+///
+/// Master-page text reaches the extracted body, and no notice can say it is missing, so a
+/// styles.xml that exists but cannot be read fails the extraction with its typed cause (the
+/// document's: malformed, unsupported or a limit; otherwise the environment's) instead of
+/// leaving that text out. Only an absent styles.xml has no master-page text.
+fn extract_odp_master_page_text(
+    archive: &mut zip::ZipArchive<impl std::io::Read + std::io::Seek>,
+    builder: &mut InternalDocumentBuilder,
+) -> crate::error::Result<()> {
+    use crate::extraction::office_metadata::{read_xml_part, xml_tree_error};
     use std::io::Read;
 
-    let mut styles_xml = String::new();
-    let Ok(file) = archive.by_name("styles.xml") else {
-        return;
+    let file = match archive.by_name("styles.xml") {
+        Ok(file) => file,
+        Err(zip::result::ZipError::FileNotFound) => return Ok(()),
+        Err(error) => return Err(crate::error::zip_member_fault("styles.xml", error)),
     };
-    if file.take(MAX_ODT_MEMBER_SIZE).read_to_string(&mut styles_xml).is_err() {
-        return;
-    }
-    let Ok(doc) = Document::parse(&styles_xml) else {
-        return;
-    };
+    let (styles_xml, _styles_held) = read_xml_part(file.take(MAX_ODT_MEMBER_SIZE), "styles.xml")?;
+    let doc = Document::parse(&styles_xml).map_err(|error| xml_tree_error("styles.xml", error))?;
 
     for master_page in doc
         .root_element()
@@ -367,6 +374,7 @@ fn extract_odp_master_page_text(archive: &mut zip::ZipArchive<Cursor<Vec<u8>>>, 
             builder.push_raw_block("odp-master-page", &paragraphs.join("\n"), None);
         }
     }
+    Ok(())
 }
 
 /// Resolve a `draw:image`'s referenced bytes from the pre-extracted image map
@@ -430,13 +438,12 @@ impl InternalDocumentExtractor for OdpExtractor {
         config: &ExtractionConfig,
     ) -> Result<InternalDocument> {
         tracing::debug!(format = "odp", size_bytes = content.len(), "extraction starting");
-        let content_owned = content.to_vec();
         let limits = config.security_limits.clone().unwrap_or_default();
 
-        let cursor = Cursor::new(content_owned.clone());
-        let mut archive = zip::ZipArchive::new(cursor)
+        // One validated archive over the borrowed input serves the slides and `meta.xml`.
+        let mut archive = zip::ZipArchive::new(Cursor::new(content))
             .map_err(|e| crate::error::XbergError::parsing(format!("Failed to open ZIP archive: {}", e)))?;
-        ZipBombValidator::new(limits.clone()).validate(&mut archive)?;
+        ZipBombValidator::new(limits).validate(&mut archive)?;
 
         let mut budget = SecurityBudget::from_config(config);
         let max_pages = config.security_limits.as_ref().and_then(|limits| limits.max_pages);
@@ -445,16 +452,8 @@ impl InternalDocumentExtractor for OdpExtractor {
 
         let mut metadata_map = AHashMap::new();
 
-        let meta_cursor = Cursor::new(content_owned);
-        let mut meta_archive = zip::ZipArchive::new(meta_cursor).map_err(|e| {
-            crate::error::XbergError::parsing(format!("Failed to open ZIP archive for metadata: {}", e))
-        })?;
-        // Second, independent `ZipArchive::new` over the same bytes: needs its own
-        // validation call, the same gap DOCX has at `extractors/docx.rs:913`. ~keep
-        ZipBombValidator::new(limits).validate(&mut meta_archive)?;
-
         // ODP `meta.xml` uses the same ODF metadata schema as ODT. ~keep
-        if let Ok(props) = office_metadata::extract_odt_properties(&mut meta_archive) {
+        if let Ok(props) = office_metadata::extract_odt_properties(&mut archive) {
             if let Some(title) = props.title {
                 metadata_map.insert(Cow::Borrowed("title"), serde_json::Value::String(title));
             }
@@ -622,6 +621,11 @@ mod tests {
     /// deterministic, network-free extraction tests. `body_inner` is placed
     /// inside `<office:presentation>`.
     fn odp_bytes(body_inner: &str) -> Vec<u8> {
+        odp_bytes_with_styles(body_inner, None)
+    }
+
+    /// `odp_bytes` with a `styles.xml` member of exactly `styles` when given.
+    fn odp_bytes_with_styles(body_inner: &str, styles: Option<&[u8]>) -> Vec<u8> {
         let content_xml = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <office:document-content
@@ -647,9 +651,36 @@ mod tests {
                 zip::write::FileOptions::<()>::default().compression_method(zip::CompressionMethod::Deflated);
             zip.start_file("content.xml", deflated).unwrap();
             zip.write_all(content_xml.as_bytes()).unwrap();
+            if let Some(styles) = styles {
+                zip.start_file("styles.xml", deflated).unwrap();
+                zip.write_all(styles).unwrap();
+            }
             zip.finish().unwrap();
         }
         buf
+    }
+
+    /// Master-page text is part of the body, so a styles.xml that exists but cannot be read
+    /// fails the extraction as malformed instead of dropping that text; an absent one has none.
+    #[tokio::test]
+    async fn an_unreadable_styles_xml_is_malformed_not_a_missing_master_page() {
+        let slide = r#"<draw:page draw:name="S"><draw:frame><draw:text-box><text:p>Body words</text:p></draw:text-box></draw:frame></draw:page>"#;
+        let extract = |styles: Option<&[u8]>| {
+            let bytes = odp_bytes_with_styles(slide, styles);
+            async move { OdpExtractor::new().extract_content(&bytes, ODP_MIME, &ExtractionConfig::default()).await }
+        };
+        let master = br#"<office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:master-styles><style:master-page><draw:frame><draw:text-box><text:p>Master footer</text:p></draw:text-box></draw:frame></style:master-page></office:master-styles></office:document-styles>"#;
+        let texts = |doc: InternalDocument| doc.elements.into_iter().map(|e| e.text).collect::<Vec<_>>();
+
+        let read = texts(extract(Some(master)).await.unwrap());
+        assert!(read.iter().any(|t| t.contains("Master footer")), "{read:?}");
+        let absent = texts(extract(None).await.unwrap());
+        assert!(absent.iter().any(|t| t.contains("Body words")) && !absent.iter().any(|t| t.contains("Master")));
+
+        for broken in [&b"<office:document-styles><unclosed"[..], &[0xff, 0xfe, b'<', b'a', b'/', b'>'][..]] {
+            let error = extract(Some(broken)).await.expect_err("an unreadable styles.xml is not skipped");
+            assert_eq!(error.failure_cause(), crate::error::FailureCause::Malformed, "{error}");
+        }
     }
 
     /// A minimal single-slide deck with one text box.
@@ -707,6 +738,28 @@ mod tests {
                 && doc.tables.iter().any(|t| t.cells.iter().flatten().any(|c| c == "B1")),
             "table cell text A1/B1 should be extracted"
         );
+    }
+
+    /// A slide's text box and table cell read `text:c` exactly as a text document does.
+    #[tokio::test]
+    async fn test_odp_space_run_counts_match_odt() {
+        for &(count, spaces) in crate::extractors::odt::tests::SPACE_RUN_CASES {
+            let run = format!(r#"A<text:s text:c="{count}"/>B"#);
+            let bytes = odp_bytes(&format!(
+                r#"<draw:page draw:name="S"><draw:frame><draw:text-box><text:p>{run}</text:p></draw:text-box></draw:frame>
+                   <draw:frame><table:table><table:table-row><table:table-cell><text:p>{run}</text:p></table:table-cell></table:table-row></table:table></draw:frame></draw:page>"#
+            ));
+            let doc = OdpExtractor::new()
+                .extract_content(&bytes, ODP_MIME, &ExtractionConfig::default())
+                .await
+                .expect("ODP extraction should succeed");
+            let expected = format!("A{}B", " ".repeat(spaces));
+            assert!(doc.elements.iter().any(|e| e.text == expected), "slide text for text:c={count:?}");
+            assert!(
+                doc.tables.iter().any(|t| t.cells.iter().flatten().any(|c| *c == expected)),
+                "slide cell for text:c={count:?}"
+            );
+        }
     }
 
     /// Confirms that ODP inherits the ODT formula (MathML→LaTeX) pipeline for

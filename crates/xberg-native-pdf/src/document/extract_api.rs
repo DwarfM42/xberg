@@ -151,7 +151,7 @@ impl PdfDocument {
             return Ok(Vec::new());
         }
 
-        let content_data = match self.get_page_content_data(page_index) {
+        let content_data = match self.cached_page_content(page_index) {
             Ok(data) => data,
             Err(error) => {
                 tracing::warn!(
@@ -817,7 +817,7 @@ impl PdfDocument {
         }
 
         // Get content stream data — skip page on decode failure (Annex I) ~keep
-        let content_data = match self.get_page_content_data(page_index) {
+        let content_data = match self.cached_page_content(page_index) {
             Ok(data) => data,
             Err(error) => {
                 tracing::warn!(
@@ -1028,7 +1028,7 @@ impl PdfDocument {
     /// surfacing their inks here would create plates that stay empty.
     pub fn get_page_inks_deep(&self, page_index: usize) -> Result<Vec<String>> {
         let resources = self.page_resources_for_inks(page_index)?;
-        let content_data = self.get_page_content_data(page_index)?;
+        let content_data = self.cached_page_content(page_index)?;
         let operators = crate::content::parser::parse_content_stream(&content_data)?;
 
         let mut ink_names: Vec<String> = Vec::new();
@@ -1280,7 +1280,7 @@ impl PdfDocument {
             reason: "Page is not a dictionary".to_string(),
         })?;
 
-        let content_data = match self.get_page_content_data(page_index) {
+        let content_data = match self.cached_page_content(page_index) {
             Ok(data) => data,
             Err(error) => {
                 tracing::warn!(
@@ -2122,7 +2122,20 @@ impl PdfDocument {
     /// This returns the decoded content stream bytes for the specified page.
     /// The content stream contains PDF operators that define the page's appearance.
     pub fn get_page_content_data(&self, page_index: usize) -> Result<Vec<u8>> {
-        Ok((*self.cached_page_content(page_index)?).clone())
+        Ok(self.cached_page_content(page_index)?.to_vec())
+    }
+
+    /// Hold decoded bytes this document keeps in the open holding allowance. When they do not fit,
+    /// the decoded page and Form caches are given up first and the charge is made once more, so a
+    /// cache never turns a document the allowance can hold into a rejection.
+    pub(crate) fn hold_decoded(&self, bytes: Vec<u8>) -> Result<xberg_document_budget::HeldBytes> {
+        if !xberg_document_budget::fits(bytes.capacity() as u64) {
+            self.page_content_cache.lock_or_recover().clear();
+            self.xobject_stream_cache.lock_or_recover().clear();
+            self.xobject_stream_cache_bytes
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(xberg_document_budget::HeldBytes::hold(bytes)?)
     }
 
     /// Shared, cached content-stream bytes for a page — the same data
@@ -2130,7 +2143,7 @@ impl PdfDocument {
     /// only ever reads the bytes, and a single `extract_words` page touches
     /// this twice (once for spans, once for chars), so handing back the `Arc`
     /// avoids copying the decompressed stream on every call.
-    pub(super) fn cached_page_content(&self, page_index: usize) -> Result<std::sync::Arc<Vec<u8>>> {
+    pub(super) fn cached_page_content(&self, page_index: usize) -> Result<std::sync::Arc<xberg_document_budget::HeldBytes>> {
         {
             let mut cache = self.page_content_cache.lock_or_recover();
             if let Some(data) = cache.get(&page_index) {
@@ -2150,7 +2163,7 @@ impl PdfDocument {
         let contents_ref = match page_dict.get("Contents") {
             Some(Object::Null) | None => {
                 tracing::debug!(target: LOG_TARGET, "Page {} has no /Contents (blank page)", page_index);
-                return Ok(std::sync::Arc::new(Vec::new()));
+                return Ok(std::sync::Arc::new(xberg_document_budget::HeldBytes::default()));
             }
             Some(c) => c,
         };
@@ -2159,7 +2172,7 @@ impl PdfDocument {
             let contents = self.load_object(contents_ref_val)?;
 
             if let Some(contents_array) = contents.as_array() {
-                let mut combined = Vec::new();
+                let mut combined = xberg_document_budget::HeldBytes::default();
 
                 for content_item in contents_array.iter() {
                     if matches!(content_item, Object::Null) {
@@ -2174,8 +2187,9 @@ impl PdfDocument {
                         }
                     })() {
                         Ok(decoded) => {
-                            combined.extend_from_slice(&decoded);
-                            combined.push(b'\n');
+                            let decoded = self.hold_decoded(decoded)?;
+                            combined.extend(&decoded)?;
+                            combined.extend(b"\n")?;
                         }
                         Err(error) => {
                             tracing::warn!(
@@ -2192,10 +2206,10 @@ impl PdfDocument {
 
                 combined
             } else {
-                self.decode_stream_with_encryption(&contents, contents_ref_val)?
+                self.hold_decoded(self.decode_stream_with_encryption(&contents, contents_ref_val)?)?
             }
         } else if let Some(contents_array) = contents_ref.as_array() {
-            let mut combined = Vec::new();
+            let mut combined = xberg_document_budget::HeldBytes::default();
 
             for content_item in contents_array.iter() {
                 if matches!(content_item, Object::Null) {
@@ -2210,8 +2224,9 @@ impl PdfDocument {
                     }
                 })() {
                     Ok(decoded) => {
-                        combined.extend_from_slice(&decoded);
-                        combined.push(b'\n');
+                        let decoded = self.hold_decoded(decoded)?;
+                        combined.extend(&decoded)?;
+                        combined.extend(b"\n")?;
                     }
                     Err(error) => {
                         tracing::warn!(
@@ -2230,7 +2245,7 @@ impl PdfDocument {
         } else {
             // Direct stream object (rare but possible)
             // For direct objects, use regular decoding (no encryption key) ~keep
-            contents_ref.decode_stream_data()?
+            self.hold_decoded(contents_ref.decode_stream_data()?)?
         };
 
         tracing::trace!(target: LOG_TARGET,

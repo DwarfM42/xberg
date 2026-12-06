@@ -1356,6 +1356,10 @@ async fn extract_bytes_input_with_layout_pages(
         .bytes
         .ok_or_else(|| XbergError::validation("extract input kind 'bytes' requires the 'bytes' field".to_string()))?;
     let (bytes, mime_type) = resolve_owned_bytes_mime(bytes, mime_type, filename.clone(), config).await?;
+    // Takes over the buffer without copying it, so a reader that must own the input shares it.
+    // Only an inline extraction registers it: its current-thread runtime never moves this task.
+    let bytes = bytes::Bytes::from(bytes);
+    let _source = crate::core::runtime::inline().then(|| crate::core::runtime::share_source(&bytes));
     let mut cfg = config.clone();
     cfg.source_name.clone_from(&filename);
     let mut result = match pages {

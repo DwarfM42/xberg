@@ -1,0 +1,27 @@
+[package]
+name = "xberg-roxmltree"
+version = "0.21.2"
+edition = "2021"
+rust-version = "1.60"
+authors = ["Yevhenii Reizner <razrfalcon@gmail.com>"]
+description = "roxmltree 0.21.2 with its tree storage charged to the document's holding allowance."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/RazrFalcon/roxmltree"
+publish = false
+
+[lib]
+name = "roxmltree"
+path = "src/lib.rs"
+
+[features]
+default = ["std", "positions"]
+positions = []
+std = ["memchr/std"]
+
+[dependencies]
+memchr = { version = "2", default-features = false }
+xberg-document-budget = { path = "../../crates/xberg-document-budget", version = "1.4.0" }
+
+[dev-dependencies]
+# The unmodified original, to show the same input still gives the same tree.
+upstream = { package = "roxmltree", version = "=0.21.2" }

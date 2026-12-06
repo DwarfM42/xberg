@@ -107,7 +107,7 @@ impl PdfDocument {
         })?;
 
         // Get content stream data — skip page on decode failure (Annex I) ~keep
-        let content_data = match self.get_page_content_data(page_index) {
+        let content_data = match self.cached_page_content(page_index) {
             Ok(data) => data,
             Err(error) => {
                 tracing::warn!(
@@ -571,10 +571,12 @@ impl PdfDocument {
         // Decode stream — reuse document-level cache shared with text extraction. ~keep
         let cached_stream = { self.xobject_stream_cache.lock_or_recover().get(&xobject_ref).cloned() };
         let stream_data = if let Some(cached) = cached_stream {
-            cached.as_ref().clone()
+            cached
         } else {
             match self.decode_stream_with_encryption(&xobject, xobject_ref) {
                 Ok(data) => {
+                    // The cache and this call share one buffer; a hit borrows it without a copy.
+                    let data = std::sync::Arc::new(self.hold_decoded(data)?);
                     const MAX_STREAM_CACHE_BYTES: usize = 50 * 1024 * 1024;
                     let current = self.xobject_stream_cache_bytes.load(Ordering::Relaxed);
                     if current + data.len() <= MAX_STREAM_CACHE_BYTES {
@@ -582,7 +584,7 @@ impl PdfDocument {
                             .store(current + data.len(), Ordering::Relaxed);
                         self.xobject_stream_cache
                             .lock_or_recover()
-                            .insert(xobject_ref, std::sync::Arc::new(data.clone()));
+                            .insert(xobject_ref, std::sync::Arc::clone(&data));
                     }
                     data
                 }

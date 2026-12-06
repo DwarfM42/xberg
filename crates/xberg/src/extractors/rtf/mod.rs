@@ -18,11 +18,13 @@ mod tables;
 
 pub use formatting::normalize_whitespace;
 pub(crate) use metadata::extract_rtf_metadata;
-pub(crate) use parser::{extract_rtf_formatting, extract_text_from_rtf, spans_to_annotations};
+pub(crate) use parser::spans_to_annotations;
+#[cfg(test)]
+pub(crate) use parser::{extract_rtf_formatting, extract_text_from_rtf};
 
 use crate::Result;
 use crate::core::config::ExtractionConfig;
-use crate::extractors::security::SecurityBudget;
+use crate::extractors::security::{SecurityBudget, SecurityError, SecurityLimits};
 use crate::plugins::{InternalDocumentExtractor, Plugin};
 use crate::types::ExtractedImage;
 use crate::types::internal::InternalDocument;
@@ -123,12 +125,11 @@ impl RtfExtractor {
     ///
     /// Extracts paragraphs (split on double-newlines), tables, formatting
     /// annotations, and header/footer content with appropriate content layers.
-    fn build_internal_document(rtf_content: &str, plain: bool) -> InternalDocument {
+    fn build_internal_document(
+        (extracted_text, tables, rtf_images, para_metas, mut formatting): parser::RtfText,
+        legacy_formatting: parser::RtfFormattingData,
+    ) -> InternalDocument {
         use crate::types::document_structure::ContentLayer;
-
-        let (extracted_text, tables, rtf_images, para_metas, mut formatting) =
-            extract_text_from_rtf(rtf_content, plain);
-        let legacy_formatting = extract_rtf_formatting(rtf_content);
         formatting.header_text = legacy_formatting.header_text;
         formatting.footer_text = legacy_formatting.footer_text;
 
@@ -373,8 +374,16 @@ impl InternalDocumentExtractor for RtfExtractor {
         let rtf_content = String::from_utf8_lossy(&normalized_content);
         let plain = true;
 
-        let (extracted_text, _tables, _images, _metas, _formatting_data) = extract_text_from_rtf(&rtf_content, plain);
-        let mut metadata_map = extract_rtf_metadata(&rtf_content, &extracted_text);
+        // Restore records of open groups are held for the whole pass; they share the content limit.
+        let room = config
+            .security_limits
+            .as_ref()
+            .map_or_else(|| SecurityLimits::default().max_content_size, |limits| limits.max_content_size);
+        // The limit is exceeded by at least one byte; the exact overshoot is not tracked.
+        let too_large = || SecurityError::ContentTooLarge { size: room.saturating_add(1), max: room };
+        // One body parse: the metadata reads the same text the document is built from.
+        let parsed = parser::extract_text_within(&rtf_content, plain, room).ok_or_else(too_large)?;
+        let mut metadata_map = extract_rtf_metadata(&rtf_content, &parsed.0);
 
         let title = metadata_map
             .remove(&Cow::Borrowed("title"))
@@ -399,7 +408,9 @@ impl InternalDocumentExtractor for RtfExtractor {
             .remove(&Cow::Borrowed("modified_at"))
             .and_then(|v| v.as_str().map(|s| s.to_string()));
 
-        let mut doc = Self::build_internal_document(&rtf_content, plain);
+        // The second pass reads only the header and footer text from its formatting state.
+        let legacy_formatting = parser::formatting_within(&rtf_content, room).ok_or_else(too_large)?;
+        let mut doc = Self::build_internal_document(parsed, legacy_formatting);
 
         // `from_utf8_lossy` above already replaced every undecodable byte with U+FFFD.
         // RTF producers routinely emit raw 8-bit bytes instead of `\'hh` escapes, so this

@@ -708,37 +708,28 @@ fn extract_all_page_images(
     // rayon's work-stealing pool needs OS threads; wasm32 has none, so it falls back to a
     // sequential iterator there, matching the gate on the paragraph pass in
     // `pdf/structure/pipeline.rs`. ~keep
+    let page = |page_idx| {
+        extract_page_images(
+            doc,
+            page_idx,
+            max_images_per_page,
+            alt_text_by_page,
+            cancel_token,
+            ocr_skip_candidate_pages,
+        )
+    };
     #[cfg(not(target_arch = "wasm32"))]
     {
         use rayon::prelude::*;
-        (0..page_count)
-            .into_par_iter()
-            .map(|page_idx| {
-                extract_page_images(
-                    doc,
-                    page_idx,
-                    max_images_per_page,
-                    alt_text_by_page,
-                    cancel_token,
-                    ocr_skip_candidate_pages,
-                )
-            })
-            .collect()
+        // An inline extraction stays on its own thread, so its decoded bytes meet its own allowance.
+        if crate::core::runtime::inline() {
+            return (0..page_count).map(page).collect();
+        }
+        (0..page_count).into_par_iter().map(page).collect()
     }
     #[cfg(target_arch = "wasm32")]
     {
-        (0..page_count)
-            .map(|page_idx| {
-                extract_page_images(
-                    doc,
-                    page_idx,
-                    max_images_per_page,
-                    alt_text_by_page,
-                    cancel_token,
-                    ocr_skip_candidate_pages,
-                )
-            })
-            .collect()
+        (0..page_count).map(page).collect()
     }
 }
 

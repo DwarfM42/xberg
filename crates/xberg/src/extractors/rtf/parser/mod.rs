@@ -11,12 +11,143 @@ mod formatting_extract;
 mod group_close;
 mod text_extract;
 
-pub(crate) use formatting_extract::{extract_rtf_formatting, spans_to_annotations};
-pub(crate) use text_extract::extract_text_from_rtf;
+pub(crate) use formatting_extract::{formatting_within, spans_to_annotations};
+pub(crate) use text_extract::{RtfText, extract_text_within};
+#[cfg(test)]
+pub(crate) use {formatting_extract::extract_rtf_formatting, text_extract::extract_text_from_rtf};
 
 use crate::extractors::rtf::encoding::{fcharset_to_codepage, parse_hex_byte, parse_rtf_control_word};
 use crate::extractors::rtf::formatting::map_offset;
 use std::collections::HashMap;
+
+/// Bytes left for the restore records of one parse pass; `None` once a record did not fit.
+pub(super) type Room = std::rc::Rc<std::cell::Cell<Option<usize>>>;
+
+pub(super) fn room(bytes: usize) -> Room {
+    std::rc::Rc::new(std::cell::Cell::new(Some(bytes)))
+}
+
+/// Make space for one more record, growing by doubling only when `room` pays for the new
+/// capacity first, so the records never hold more than the room.
+fn reserve_one<E>(records: &mut Vec<E>, room: &Room) -> bool {
+    if records.len() < records.capacity() {
+        return true;
+    }
+    let extra = records.capacity().max(4);
+    match (room.get(), extra.checked_mul(std::mem::size_of::<E>())) {
+        (Some(left), Some(bytes)) if bytes <= left => {
+            room.set(Some(left - bytes));
+            records.reserve_exact(extra);
+            true
+        }
+        _ => {
+            room.set(None);
+            false
+        }
+    }
+}
+
+/// A group-scoped value. An open group costs nothing until it changes the value; then the value
+/// its `}` restores is recorded once, however often the group changes it. A `}` with no open
+/// group keeps the root value.
+pub(super) struct Scoped<T> {
+    value: T,
+    depth: usize,
+    saved: Vec<(usize, T)>,
+    room: Room,
+}
+
+impl<T: Copy + PartialEq> Scoped<T> {
+    pub(super) fn new(value: T, room: &Room) -> Self {
+        Self {
+            value,
+            depth: 0,
+            saved: Vec::new(),
+            room: room.clone(),
+        }
+    }
+
+    pub(super) fn get(&self) -> T {
+        self.value
+    }
+
+    pub(super) fn open(&mut self) {
+        self.depth += 1;
+    }
+
+    pub(super) fn set(&mut self, value: T) {
+        if value == self.value {
+            return;
+        }
+        if self.depth > 0 && self.saved.last().is_none_or(|&(depth, _)| depth != self.depth) {
+            if !reserve_one(&mut self.saved, &self.room) {
+                return;
+            }
+            self.saved.push((self.depth, self.value));
+        }
+        self.value = value;
+    }
+
+    /// The value the innermost group's `}` restores, when that group changed it.
+    pub(super) fn restored(&self) -> Option<T> {
+        self.saved
+            .last()
+            .filter(|&&(depth, _)| self.depth > 0 && depth == self.depth)
+            .map(|&(_, value)| value)
+    }
+
+    pub(super) fn close(&mut self) {
+        if self.depth == 0 {
+            return;
+        }
+        if let Some(value) = self.restored() {
+            self.value = value;
+            self.saved.pop();
+        }
+        self.depth -= 1;
+    }
+}
+
+/// Which open groups wrote text: a new group starts without text, and only the depths of groups
+/// that wrote are recorded. A `}` with no open group reports no text.
+pub(super) struct GroupText {
+    depth: usize,
+    wrote: Vec<usize>,
+    room: Room,
+}
+
+impl GroupText {
+    pub(super) fn new(room: &Room) -> Self {
+        Self {
+            depth: 0,
+            wrote: Vec::new(),
+            room: room.clone(),
+        }
+    }
+
+    pub(super) fn open(&mut self) {
+        self.depth += 1;
+    }
+
+    pub(super) fn mark(&mut self) {
+        if self.depth > 0 && self.wrote.last() != Some(&self.depth) && reserve_one(&mut self.wrote, &self.room) {
+            self.wrote.push(self.depth);
+        }
+    }
+
+    /// Close the innermost group, returning whether it wrote text.
+    pub(super) fn close(&mut self) -> bool {
+        if self.depth == 0 {
+            return false;
+        }
+        let wrote = self.wrote.last() == Some(&self.depth);
+        if wrote {
+            self.wrote.pop();
+        }
+        self.depth -= 1;
+        wrote
+    }
+}
 
 /// Metadata for a single paragraph extracted from RTF.
 #[cfg_attr(alef, alef(skip))]
@@ -75,7 +206,7 @@ pub struct RtfFormattingData {
 /// byte ranges are guaranteed to align with the output text, eliminating
 /// the offset-drift bug that occurred when formatting was tracked in a
 /// separate pass.
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct FmtState {
     bold: bool,
     italic: bool,
@@ -85,10 +216,8 @@ struct FmtState {
 }
 
 struct FormattingTracker {
-    /// Current formatting state.
-    fmt: FmtState,
-    /// Stack of formatting states pushed on `{` and popped on `}`.
-    fmt_stack: Vec<FmtState>,
+    /// Current formatting state, restored at the `}` of a group that changed it.
+    fmt: Scoped<FmtState>,
     /// Byte offset where the current span started.
     span_start: usize,
     /// Accumulated formatting spans (byte offsets into pre-normalized result).
@@ -96,101 +225,78 @@ struct FormattingTracker {
 }
 
 impl FormattingTracker {
-    fn new() -> Self {
+    fn new(room: &Room) -> Self {
         Self {
-            fmt: FmtState::default(),
-            fmt_stack: Vec::new(),
+            fmt: Scoped::new(FmtState::default(), room),
             span_start: 0,
             spans: Vec::new(),
         }
     }
 
-    /// Push current formatting state onto the stack (called on `{`).
+    /// Enter a group (called on `{`).
     fn push(&mut self) {
-        self.fmt_stack.push(self.fmt.clone());
+        self.fmt.open();
     }
 
-    /// Pop formatting state from the stack (called on `}`).
+    /// Leave a group (called on `}`).
     /// If formatting changed inside the group, close the current span.
     fn pop(&mut self, text_offset: usize) {
-        if let Some(parent) = self.fmt_stack.pop() {
-            let changed = self.fmt.bold != parent.bold
-                || self.fmt.italic != parent.italic
-                || self.fmt.underline != parent.underline
-                || self.fmt.strikethrough != parent.strikethrough
-                || self.fmt.color_idx != parent.color_idx;
-            if changed {
-                if text_offset > self.span_start {
-                    self.spans.push(RtfFormattingSpan {
-                        start: self.span_start,
-                        end: text_offset,
-                        bold: self.fmt.bold,
-                        italic: self.fmt.italic,
-                        underline: self.fmt.underline,
-                        strikethrough: self.fmt.strikethrough,
-                        color_index: self.fmt.color_idx,
-                    });
-                }
-                self.span_start = text_offset;
-                self.fmt = parent;
-            }
+        if self.fmt.restored().is_some_and(|parent| parent != self.fmt.get()) {
+            self.close_span(text_offset);
+        }
+        self.fmt.close();
+    }
+
+    /// Switch to `next`, closing the current span if the formatting changed.
+    fn change(&mut self, text_offset: usize, next: FmtState) {
+        if next != self.fmt.get() {
+            self.close_span(text_offset);
+            self.fmt.set(next);
         }
     }
 
     /// Update a formatting field, closing the current span if the value changed.
     fn update_bold(&mut self, text_offset: usize, val: bool) {
-        if val != self.fmt.bold {
-            self.close_span(text_offset);
-            self.fmt.bold = val;
-        }
+        let next = FmtState { bold: val, ..self.fmt.get() };
+        self.change(text_offset, next);
     }
 
     fn update_italic(&mut self, text_offset: usize, val: bool) {
-        if val != self.fmt.italic {
-            self.close_span(text_offset);
-            self.fmt.italic = val;
-        }
+        let next = FmtState { italic: val, ..self.fmt.get() };
+        self.change(text_offset, next);
     }
 
     fn update_underline(&mut self, text_offset: usize, val: bool) {
-        if val != self.fmt.underline {
-            self.close_span(text_offset);
-            self.fmt.underline = val;
-        }
+        let next = FmtState { underline: val, ..self.fmt.get() };
+        self.change(text_offset, next);
     }
 
     fn update_strikethrough(&mut self, text_offset: usize, val: bool) {
-        if val != self.fmt.strikethrough {
-            self.close_span(text_offset);
-            self.fmt.strikethrough = val;
-        }
+        let next = FmtState { strikethrough: val, ..self.fmt.get() };
+        self.change(text_offset, next);
     }
 
     fn update_color(&mut self, text_offset: usize, val: u16) {
-        if val != self.fmt.color_idx {
-            self.close_span(text_offset);
-            self.fmt.color_idx = val;
-        }
+        let next = FmtState { color_idx: val, ..self.fmt.get() };
+        self.change(text_offset, next);
     }
 
     /// Reset all formatting to default, closing the current span if needed.
     fn reset_all(&mut self, text_offset: usize) {
-        if self.fmt.bold || self.fmt.italic || self.fmt.underline || self.fmt.strikethrough || self.fmt.color_idx != 0 {
-            self.close_span(text_offset);
-            self.fmt = FmtState::default();
-        }
+        self.change(text_offset, FmtState::default());
     }
 
     fn close_span(&mut self, text_offset: usize) {
         if text_offset > self.span_start {
+            let fmt = self.fmt.get();
             self.spans.push(RtfFormattingSpan {
                 start: self.span_start,
                 end: text_offset,
-                bold: self.fmt.bold,
-                italic: self.fmt.italic,
-                underline: self.fmt.underline,
-                strikethrough: self.fmt.strikethrough,
-                color_index: self.fmt.color_idx,
+                bold: fmt.bold,
+                italic: fmt.italic,
+                underline: fmt.underline,
+                strikethrough: fmt.strikethrough,
+                color_index: fmt.color_idx,
             });
         }
         self.span_start = text_offset;
@@ -198,22 +304,8 @@ impl FormattingTracker {
 
     /// Close the final span at the end of parsing.
     fn finalize(&mut self, text_offset: usize) {
-        if text_offset > self.span_start
-            && (self.fmt.bold
-                || self.fmt.italic
-                || self.fmt.underline
-                || self.fmt.strikethrough
-                || self.fmt.color_idx != 0)
-        {
-            self.spans.push(RtfFormattingSpan {
-                start: self.span_start,
-                end: text_offset,
-                bold: self.fmt.bold,
-                italic: self.fmt.italic,
-                underline: self.fmt.underline,
-                strikethrough: self.fmt.strikethrough,
-                color_index: self.fmt.color_idx,
-            });
+        if self.fmt.get() != FmtState::default() {
+            self.close_span(text_offset);
         }
     }
 
@@ -379,22 +471,18 @@ fn parse_font_charset_table(content: &str) -> HashMap<u16, u32> {
 ///
 /// `\deffN` is document-global rather than scoped: it is typically declared
 /// once, before any nested group has a chance to inherit it, so it is tracked
-/// separately from `font_id_stack` rather than written into the stack itself.
+/// separately from the group-scoped font id rather than written into it.
 #[inline]
 fn resolve_decode_codepage(
-    font_id_stack: &[Option<u16>],
+    font_id: Option<u16>,
     default_font_id: Option<u16>,
     font_charsets: &HashMap<u16, u32>,
-    ansi_codepage_stack: &[u32],
+    ansi_codepage: u32,
 ) -> u32 {
-    font_id_stack
-        .last()
-        .copied()
-        .flatten()
+    font_id
         .or(default_font_id)
         .and_then(|id| font_charsets.get(&id).copied())
-        .or_else(|| ansi_codepage_stack.last().copied())
-        .unwrap_or(1252)
+        .unwrap_or(ansi_codepage)
 }
 
 /// Close a `\fldinst` (field-instruction) destination if this `}` ends it,

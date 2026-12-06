@@ -92,6 +92,23 @@ pub(crate) fn check_output_cap(filter_name: &str, output_len: usize, max_output_
     Ok(())
 }
 
+/// Spend `len` produced bytes of the open work allowance ([`xberg_document_budget`]).
+pub(crate) fn charge_decoded(len: usize) -> Result<()> {
+    Ok(xberg_document_budget::spend_work(len as u64)?)
+}
+
+/// Hold one owned stage output in the open holding allowance for as long as the pipeline keeps it.
+/// An output whose length fits but whose spare capacity does not gives the spare back first.
+fn hold_stage(stage: &mut std::borrow::Cow<'_, [u8]>) -> Result<xberg_document_budget::Held> {
+    let std::borrow::Cow::Owned(bytes) = stage else {
+        return Ok(xberg_document_budget::Held::none());
+    };
+    if !xberg_document_budget::fits(bytes.capacity() as u64) && xberg_document_budget::fits(bytes.len() as u64) {
+        bytes.shrink_to_fit();
+    }
+    Ok(xberg_document_budget::Held::new(bytes.capacity() as u64)?)
+}
+
 /// PDF stream filter types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Filter {
@@ -291,12 +308,61 @@ fn decode_stream_with_options_and_expected_size(
         .unwrap_or_else(default_max_decompressed_size);
 
     let compressed_size = data.len();
-    let mut current = data.to_vec();
+    // The first stage reads the caller's bytes in place; only stage outputs are owned.
+    let mut current = std::borrow::Cow::Borrowed(data);
+    // The charge of the stage output `current` owns; replaced only after the next one is charged.
+    let mut current_held = xberg_document_budget::Held::none();
 
     for (filter_index, filter_name) in filters.iter().enumerate() {
-        let decoder = create_decoder(filter_name)?;
+        let is_final_filter = filter_index + 1 == filters.len();
+        let mut decoder = create_decoder(filter_name)?;
+        // Open work and holding allowances narrow the output window to the smaller of what they
+        // still permit, so no stage produces more than one byte (one unit for RunLength/LZW) past it.
+        let work = xberg_document_budget::work_left()?;
+        let holding = xberg_document_budget::holding_left()?;
+        let (window, bound_by) = match (work, holding) {
+            (Some(work), Some(holding)) if holding < work => (Some(holding), xberg_document_budget::Overrun::Holding),
+            (None, Some(holding)) => (Some(holding), xberg_document_budget::Overrun::Holding),
+            (work, _) => (work, xberg_document_budget::Overrun::Work),
+        };
+        let mut cap = max_size;
+        let mut narrowed = false;
+        if let Some(left) = window {
+            if decoder.name() == "FlateDecode" {
+                if left < flate::effective_limit().saturating_sub(1) {
+                    // Flate rejects at `len >= limit`; `left + 1` lets exactly `left` bytes through.
+                    decoder = Box::new(FlateDecoder::with_limit(left + 1));
+                    narrowed = true;
+                }
+            } else if max_size == 0 || left < max_size as u64 {
+                // `0` would disable the cap; a spent allowance still stops after one unit.
+                cap = usize::try_from(left).unwrap_or(usize::MAX).max(1);
+                narrowed = true;
+            }
+        }
 
-        current = decoder.decode(&current, max_size)?;
+        let produced = match decoder.decode(&current, cap) {
+            Err(Error::DecompressionLimit(_)) if narrowed => {
+                let reached = window.unwrap_or_default().saturating_add(1);
+                // The whole stream is at least this long: if that already breaks the ratio, the
+                // ratio rejection an unbounded decode reaches is kept.
+                let ratio_exceeded = max_ratio > 0
+                    && compressed_size > 0
+                    && !(is_final_filter && expected_filter_output_size.is_some())
+                    && reached / compressed_size as u64 > max_ratio as u64;
+                let first = xberg_document_budget::overrun(bound_by);
+                return Err(if ratio_exceeded {
+                    Error::DecompressionLimit(format!(
+                        "Decompression bomb detected: ratio over {max_ratio}:1 (compressed: {compressed_size} bytes, \
+                         decompressed: more than {reached} bytes)"
+                    ))
+                } else {
+                    first.into()
+                });
+            }
+            result => result?,
+        };
+        current = std::borrow::Cow::Owned(produced);
 
         // SECURITY: Check decompression ratio after each filter. Image callers may
         // provide the exact byte count implied by Width x Height x components x bpc
@@ -305,7 +371,6 @@ fn decode_stream_with_options_and_expected_size(
         // useful bomb signal for it. Arbitrary streams receive no exception.
         // PDF Spec: ISO 32000-1:2008 does not specify limits, but this is a
         // critical security measure to prevent decompression bomb attacks. ~keep
-        let is_final_filter = filter_index + 1 == filters.len();
         let matches_expected_size = is_final_filter && expected_filter_output_size == Some(current.len());
         if max_ratio > 0 && compressed_size > 0 && !matches_expected_size {
             let ratio = current.len() as u64 / compressed_size.max(1) as u64;
@@ -328,21 +393,30 @@ fn decode_stream_with_options_and_expected_size(
                 max_size
             )));
         }
+        // Charged after the stage's own checks, so a stream they reject keeps its reason.
+        charge_decoded(current.len())?;
+        current_held = hold_stage(&mut current)?;
         if let PredictorPlacement::PerFilter(stages) = predictors
             && let Some(Some(params)) = stages.get(filter_index)
             && params.predictor != 1
         {
-            current = decode_predictor(&current, params)?;
+            current = std::borrow::Cow::Owned(decode_predictor(&current, params)?);
+            charge_decoded(current.len())?;
+            current_held = hold_stage(&mut current)?;
         }
     }
 
     if let PredictorPlacement::AfterFilters(Some(params)) = predictors
         && params.predictor != 1
     {
-        current = decode_predictor(&current, params)?;
+        current = std::borrow::Cow::Owned(decode_predictor(&current, params)?);
+        charge_decoded(current.len())?;
+        current_held = hold_stage(&mut current)?;
     }
 
-    Ok(current)
+    // The output leaves counted only where a caller holds it again (page and Form caches).
+    drop(current_held);
+    Ok(current.into_owned())
 }
 
 /// Decode stream data using a filter pipeline with optional decode parameters.
@@ -578,7 +652,7 @@ mod tests {
         let result = decode_stream_with_options(&compressed, &filters, None, None);
 
         match result {
-            Err(Error::Decode(message)) => {
+            Err(Error::DecompressionLimit(message)) => {
                 assert!(
                     message.contains("Decompression bomb detected: ratio"),
                     "a bomb above the floor and below the absolute cap must be caught by the \
@@ -638,5 +712,111 @@ mod tests {
         let decoded = decode_stream_with_options(&compressed, &filters, None, None)
             .expect("a large, low-ratio stream inside the flate ceiling must not be read as a bomb");
         assert_eq!(decoded.len(), DECOMPRESSED_LEN);
+    }
+
+    use xberg_document_budget::with_budget;
+
+    fn zlib(data: &[u8]) -> Vec<u8> {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    /// The allowance admits exactly its size, rejects the next byte with a typed work limit, and
+    /// stays spent for every later decode of the same allowance.
+    #[test]
+    fn decode_work_admits_its_size_and_rejects_the_next_byte() {
+        let plain: Vec<u8> = (0..1000u32).map(|i| (i % 7) as u8).collect();
+        let flate = zlib(&plain);
+        let filters = vec!["FlateDecode".to_string()];
+        let unbounded = decode_stream(&flate, &filters).unwrap();
+
+        let (exact, exhausted) = with_budget(Some(1000), None, || decode_stream(&flate, &filters));
+        assert_eq!(exact.unwrap(), unbounded);
+        assert!(exhausted.is_none());
+
+        let (over, exhausted) = with_budget(Some(999), None, || {
+            let first = decode_stream(&flate, &filters);
+            let later = decode_stream(b"41", &["ASCIIHexDecode".to_string()]);
+            (first, later)
+        });
+        assert!(matches!(over.0, Err(Error::DecodeWorkLimit(_))), "{:?}", over.0);
+        assert!(matches!(over.1, Err(Error::DecodeWorkLimit(_))), "{:?}", over.1);
+        assert!(exhausted.is_some());
+        // Outside the allowance nothing is charged or limited.
+        assert_eq!(decode_stream(&flate, &filters).unwrap(), unbounded);
+    }
+
+    /// Every produced stage is work, intermediate ones included; a non-Flate stage meets the same
+    /// window as Flate does.
+    #[test]
+    fn decode_work_counts_every_stage() {
+        let plain = vec![b'x'; 300];
+        let hex: Vec<u8> = zlib(&plain).iter().flat_map(|b| format!("{b:02X}").into_bytes()).collect();
+        let filters = vec!["ASCIIHexDecode".to_string(), "FlateDecode".to_string()];
+        let compressed_len = zlib(&plain).len() as u64;
+
+        let (ok, exhausted) = with_budget(Some(compressed_len + 300), None, || decode_stream(&hex, &filters));
+        assert_eq!(ok.unwrap(), plain);
+        assert!(exhausted.is_none());
+        let (short, exhausted) = with_budget(Some(compressed_len + 299), None, || decode_stream(&hex, &filters));
+        assert!(matches!(short, Err(Error::DecodeWorkLimit(_))), "{short:?}");
+        assert!(exhausted.is_some());
+        let (first_stage, _) = with_budget(Some(compressed_len - 1), None, || decode_stream(&hex, &filters));
+        assert!(matches!(first_stage, Err(Error::DecodeWorkLimit(_))), "{first_stage:?}");
+    }
+
+    /// A stream whose ratio is already a bomb at the narrowed window keeps the ratio rejection it
+    /// has without an allowance.
+    #[test]
+    fn decode_work_keeps_the_ratio_rejection() {
+        let flate = zlib(&vec![0u8; 1 << 20]);
+        let filters = vec!["FlateDecode".to_string()];
+        assert!(matches!(decode_stream(&flate, &filters), Err(Error::DecompressionLimit(_))));
+        let (narrowed, exhausted) = with_budget(Some(1 << 19), None, || decode_stream(&flate, &filters));
+        assert!(matches!(narrowed, Err(Error::DecompressionLimit(_))), "{narrowed:?}");
+        assert!(exhausted.is_some());
+    }
+
+    /// Two stage outputs that exist at once are held together; the smallest allowance that admits
+    /// the decode is at least their sum, the next byte less is a holding limit, and every charge
+    /// is returned once the pipeline hands its output back.
+    #[test]
+    fn decode_holding_counts_coexisting_stages_and_returns_them() {
+        let plain = vec![b'x'; 300];
+        let flate = zlib(&plain);
+        let hex: Vec<u8> = flate.iter().flat_map(|b| format!("{b:02X}").into_bytes()).collect();
+        let filters = vec!["ASCIIHexDecode".to_string(), "FlateDecode".to_string()];
+        let unbounded = decode_stream(&hex, &filters).unwrap();
+        let run = |holding: u64| {
+            with_budget(None, Some(holding), || {
+                let decoded = decode_stream(&hex, &filters);
+                (decoded, xberg_document_budget::holding_left())
+            })
+        };
+        // The smallest admitting allowance, found over a bounded range (the result is monotone).
+        let (mut low, mut high) = (0u64, 1u64 << 20);
+        while low < high {
+            let mid = (low + high) / 2;
+            if run(mid).0.0.is_ok() { high = mid } else { low = mid + 1 }
+        }
+        assert!(low >= (flate.len() + plain.len()) as u64, "both stages are held at once: {low}");
+        let ((decoded, left), overrun) = run(low);
+        assert_eq!(decoded.unwrap(), unbounded);
+        assert_eq!(left, Ok(Some(low)), "every stage charge is returned");
+        assert_eq!(overrun, None);
+        let ((decoded, _), overrun) = run(low - 1);
+        assert!(matches!(decoded, Err(Error::HoldingLimit(_))), "{decoded:?}");
+        assert_eq!(overrun, Some(xberg_document_budget::Overrun::Holding));
+    }
+
+    /// A stream that would break the ratio keeps its ratio rejection under a holding window too.
+    #[test]
+    fn decode_holding_window_keeps_the_ratio_rejection() {
+        let flate = zlib(&vec![0u8; 1 << 20]);
+        let filters = vec!["FlateDecode".to_string()];
+        let (narrowed, exhausted) = with_budget(None, Some(1 << 19), || decode_stream(&flate, &filters));
+        assert!(matches!(narrowed, Err(Error::DecompressionLimit(_))), "{narrowed:?}");
+        assert!(exhausted.is_some());
     }
 }

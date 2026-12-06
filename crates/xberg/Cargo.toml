@@ -1468,7 +1468,7 @@ rmcp = { version = "3.10.0", features = [
 ], optional = true }
 rmp-serde = "1.3"
 
-roxmltree = { version = "0.21.2", optional = true }
+roxmltree = { package = "xberg-roxmltree", path = "../../vendored/roxmltree", version = "0.21.2", optional = true }
 rqrr = { package = "rqrr-zeroize", version = "0.10.1", optional = true }
 rusqlite = { workspace = true, optional = true }
 sceptre = { workspace = true, optional = true }
@@ -1558,6 +1558,7 @@ xberg-gliner = { workspace = true, optional = true }
 xberg-libheif = { path = "../xberg-libheif", version = "1.4.0", optional = true, default-features = false, features = ["v1_19"] }
 xberg-libwpd = { path = "../xberg-libwpd", version = "1.4.0", optional = true }
 xberg-native-pdf = { workspace = true, optional = true }
+xberg-document-budget = { workspace = true }
 # No `version` on this path-dep: xberg-tesseract carries `links =
 # "xberg_tesseract"`, and a versioned path-dep makes the maturin sdist
 # resolve two copies (path + registry) of a `links` crate, which cargo rejects

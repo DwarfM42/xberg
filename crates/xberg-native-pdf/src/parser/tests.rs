@@ -1,5 +1,33 @@
 use super::*;
 
+/// Stream data parsed from a slice of the shared source is a view of it, not a copy; the bytes
+/// are the same either way, and outside a share (or for other input) the data is copied.
+#[test]
+fn stream_data_shares_the_source_it_was_parsed_from() {
+    let source = bytes::Bytes::from_static(b"<< /Length 5 >>\nstream\nhello\nendstream");
+    let parse = |input: &[u8]| match parse_object(input).unwrap().1 {
+        Object::Stream { data, .. } => data,
+        other => panic!("not a stream: {other:?}"),
+    };
+    let within = |data: &bytes::Bytes| {
+        source.as_ptr_range().start <= data.as_ptr_range().start && data.as_ptr_range().end <= source.as_ptr_range().end
+    };
+
+    let copied = parse(&source);
+    assert!(!within(&copied));
+    let shared = {
+        let _share = share_streams_from(&source);
+        parse(&source)
+    };
+    assert!(within(&shared), "the stream data is a view of the source");
+    assert_eq!(shared, copied);
+    assert_eq!(&shared[..], b"hello");
+
+    let other = source.to_vec();
+    let _share = share_streams_from(&source);
+    assert!(!within(&parse(&other)), "input outside the shared source is copied");
+}
+
 #[test]
 fn test_parse_null() {
     let input = b"null";

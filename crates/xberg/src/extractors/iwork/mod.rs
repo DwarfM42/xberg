@@ -98,26 +98,34 @@ pub(crate) fn validate_iwork_zip(content: &[u8], limits: &SecurityLimits) -> Res
     Ok(())
 }
 
-/// Collects all .iwa file paths from a ZIP archive.
+/// Collects all .iwa file paths from a ZIP archive, in central-directory order.
 ///
-/// Opens the ZIP from `content`, iterates every entry, and returns the names of
-/// all entries whose path ends with `.iwa`. Entries that cannot be read are
-/// silently skipped (consistent with the per-extractor `filter_map` pattern).
+/// Only the names are read; a name the archive cannot decode is an error, since whether it is an
+/// `.iwa` member cannot then be told.
 pub(crate) fn collect_iwa_paths(content: &[u8]) -> Result<Vec<String>> {
     let cursor = Cursor::new(content);
-    let mut archive =
+    let archive =
         zip::ZipArchive::new(cursor).map_err(|e| XbergError::parsing(format!("Failed to open iWork ZIP: {e}")))?;
 
-    let iwa_paths: Vec<String> = (0..archive.len())
-        .filter_map(|i| {
-            archive.by_index(i).ok().and_then(|f| {
-                let name = f.name().ok()?.into_owned();
-                if name.ends_with(".iwa") { Some(name) } else { None }
-            })
-        })
-        .collect();
-
+    let mut iwa_paths = Vec::new();
+    for name in archive.file_names() {
+        let name = name.map_err(|error| member_fault("an archive member name", error))?;
+        if name.ends_with(".iwa") {
+            iwa_paths.push(name.into_owned());
+        }
+    }
     Ok(iwa_paths)
+}
+
+/// Type a failure to open or read one member of the in-memory archive (see
+/// [`crate::error::zip_member_fault`]).
+pub(super) fn member_fault(member: &str, error: zip::result::ZipError) -> XbergError {
+    crate::error::zip_member_fault(&format!("iWork member {member}"), error)
+}
+
+/// A member's bytes that break the IWA framing or its Snappy data.
+fn iwa_malformed(message: String) -> XbergError {
+    crate::error::DocumentFault::parsing(crate::error::FailureCause::Malformed, message)
 }
 
 /// Read and Snappy-decompress a single `.iwa` file from the ZIP archive.
@@ -135,9 +143,10 @@ pub(crate) fn read_iwa_file(content: &[u8], path: &str, expansion: &mut IwaExpan
     let mut archive =
         zip::ZipArchive::new(cursor).map_err(|e| XbergError::parsing(format!("Failed to open iWork ZIP: {e}")))?;
 
-    let mut file = archive
-        .by_name(path)
-        .map_err(|_| XbergError::parsing(format!("IWA file not found in archive: {path}")))?;
+    let mut file = archive.by_name(path).map_err(|error| match error {
+        zip::result::ZipError::FileNotFound => XbergError::parsing(format!("IWA file not found in archive: {path}")),
+        error => member_fault(path, error),
+    })?;
 
     let declared_size = file.size();
     expansion.validate_member_size(declared_size)?;
@@ -145,15 +154,19 @@ pub(crate) fn read_iwa_file(content: &[u8], path: &str, expansion: &mut IwaExpan
         size: usize::MAX,
         max: expansion.max_size.min(MAX_IWA_DECOMPRESSED_SIZE),
     })?;
-    let mut raw = Vec::with_capacity(declared_usize.min(MAX_IWA_DECOMPRESSED_SIZE));
+    let mut raw = Vec::new();
+    // A failed reservation is the environment's, not the document's.
+    raw.try_reserve_exact(declared_usize.min(MAX_IWA_DECOMPRESSED_SIZE))
+        .map_err(|error| XbergError::Io(std::io::Error::new(std::io::ErrorKind::OutOfMemory, error)))?;
     // `file.size()` is only the archive's *declared* uncompressed size, and the `zip` crate
     // does not bound the decompressed side, so `validate_member_size` above constrains a claim
     // rather than the read. Bound the read by that claim and reject a member that exceeds it.
     // GHSA-85w9-wqcq-x48r. ~keep
     let mut bounded = (&mut file).take(declared_size.saturating_add(1));
+    // `read_to_end` already retries `Interrupted`, as the `Read` contract asks.
     bounded
         .read_to_end(&mut raw)
-        .map_err(|e| XbergError::parsing(format!("Failed to read IWA file {path}: {e}")))?;
+        .map_err(|error| member_fault(path, zip::result::ZipError::Io(error)))?;
     if u64::try_from(raw.len()).unwrap_or(u64::MAX) > declared_size {
         return Err(SecurityError::ContentTooLarge {
             size: raw.len(),
@@ -182,7 +195,7 @@ pub(crate) fn decode_iwa_stream(data: &[u8], expansion: &mut IwaExpansionBudget)
     }
 
     if i != data.len() {
-        return Err(XbergError::parsing(format!(
+        return Err(iwa_malformed(format!(
             "IWA stream has {} trailing framing bytes",
             data.len() - i
         )));
@@ -198,9 +211,9 @@ fn read_iwa_chunk(data: &[u8], offset: usize) -> Result<(u8, &[u8], usize)> {
     let payload_offset = offset + 4;
     let end = payload_offset
         .checked_add(chunk_len)
-        .ok_or_else(|| XbergError::parsing("IWA chunk offset overflow"))?;
+        .ok_or_else(|| iwa_malformed("IWA chunk offset overflow".to_string()))?;
     if end > data.len() {
-        return Err(XbergError::parsing(format!(
+        return Err(iwa_malformed(format!(
             "IWA chunk out of bounds: offset={payload_offset}, chunk_len={chunk_len}, data_len={}",
             data.len()
         )));
@@ -218,11 +231,11 @@ fn append_iwa_chunk(
     match chunk_type {
         0x00 => {
             let length = snap::raw::decompress_len(payload)
-                .map_err(|error| XbergError::parsing(format!("Snappy length preflight failed: {error}")))?;
+                .map_err(|error| iwa_malformed(format!("Snappy length preflight failed: {error}")))?;
             account_iwa_expansion(output.len(), length, expansion)?;
             let decompressed = decoder
                 .decompress_vec(payload)
-                .map_err(|error| XbergError::parsing(format!("Snappy decompression failed: {error}")))?;
+                .map_err(|error| iwa_malformed(format!("Snappy decompression failed: {error}")))?;
             output.extend_from_slice(&decompressed);
         }
         0x01 => {
@@ -230,9 +243,10 @@ fn append_iwa_chunk(
             output.extend_from_slice(payload);
         }
         _ => {
-            return Err(XbergError::parsing(format!(
-                "Unknown IWA chunk type: 0x{chunk_type:02x}"
-            )));
+            return Err(crate::error::DocumentFault::parsing(
+                crate::error::FailureCause::Unsupported,
+                format!("Unknown IWA chunk type: 0x{chunk_type:02x}"),
+            ));
         }
     }
     Ok(())

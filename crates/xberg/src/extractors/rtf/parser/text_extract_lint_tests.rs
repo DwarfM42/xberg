@@ -109,3 +109,84 @@ fn should_preserve_primary_image_bytes_and_suppress_paired_fallback_in_both_mode
         );
     }
 }
+
+/// Inputs whose group scopes stress inheritance, restore and recovery; the digests were fixed on
+/// the full per-group stack implementation, so the sparse records must reproduce them exactly.
+fn scope_cases() -> Vec<String> {
+    let deep = format!("{{\\rtf1 {}A{} B}}", "{".repeat(300), "}".repeat(300));
+    let changed = format!("{{\\rtf1 {}x{}y}}", "{\\b ".repeat(40), "}".repeat(40));
+    let mut cases = vec![deep, changed];
+    cases.extend(
+        [
+            r"{\rtf1\ansi\ansicpg1251{\fonttbl{\f0\fcharset0 Arial;}{\f1\fcharset204 Cyr;}}\f0 a{\f1\'e0{\b\'e1}\'e2}\'e0{\ansicpg1252\'e0}\'e0}",
+            r"{\rtf1 {\b A{\i B}{\i0\b0 C}D\b0 E\b F}G}",
+            r"{\rtf1 {\b x\b0\b y}z}",
+            r"{\rtf1 {\uc2 {\u1040??a}\u1041??b}\u1042?c}",
+            r"{\rtf1 A{\v H{\v0 V}I}J{\plain K}L}",
+            r"{\rtf1 {\*\shppict{\pict\pngblip 89504e47}}{\nonshppict{\pict\wmetafile8 0102}}T{{\*\shppict{\pict\pngblip 89}}}U}",
+            r#"{\rtf1 {\field{\*\fldinst HYPERLINK "https://e.x/\'fc"}{\fldrslt {\b \u252?n\u239?}}} after}"#,
+            r"{\rtf1 {\header {\b Head}}{\footer Foot}Body}",
+            r"{\rtf1 {\b a}}}} b{\i c}}",
+            r"}}{\rtf1 x{\b y}}",
+            r"{\rtf1 {\cf2 r{\cf2 s}\cf0 t}{\ul u\ulnone v}{\strike w}}",
+        ]
+        .map(str::to_string),
+    );
+    cases
+}
+
+fn scope_digest(rtf: &str) -> String {
+    let spans = |formatting: &super::RtfFormattingData| {
+        formatting
+            .spans
+            .iter()
+            .map(|s| (s.start, s.end, s.bold, s.italic, s.underline, s.strikethrough, s.color_index))
+            .collect::<Vec<_>>()
+    };
+    let mut digest = String::new();
+    for plain in [true, false] {
+        let (text, tables, images, metas, formatting) = extract_text_from_rtf(rtf, plain);
+        digest.push_str(&format!(
+            "{text:?}|{:?}|{}|{}|{metas:?}|{:?};",
+            spans(&formatting),
+            tables.len(),
+            images.iter().map(|i| (i.format, i.data.len())).collect::<Vec<_>>().len(),
+            formatting.hyperlinks
+        ));
+    }
+    let legacy = crate::extractors::rtf::extract_rtf_formatting(rtf);
+    digest.push_str(&format!(
+        "{:?}|{:?}|{:?}|{:?}",
+        spans(&legacy),
+        legacy.header_text,
+        legacy.footer_text,
+        legacy.hyperlinks
+    ));
+    digest
+}
+
+#[test]
+fn group_scopes_keep_text_formatting_and_header_footer() {
+    const PARAGRAPH: &str =
+        "[ParagraphMeta { heading_level: 0, list_level: None, list_id: None, is_table: false, ordered: false }]";
+    let expected: Vec<String> = [
+        r#""A B"|[]|0|0|P|[];"A B"|[]|0|0|P|[];[]|None|None|[]"#,
+        r#""x y"|[(0, 1, true, false, false, false, 0)]|0|0|P|[];"x y"|[(0, 1, true, false, false, false, 0)]|0|0|P|[];[(0, 1, true, false, false, false, 0)]|None|None|[]"#,
+        r#""aаб в àà à"|[(0, 3, false, false, false, false, 0), (3, 5, true, false, false, false, 0)]|0|0|P|[];"aаб в àà à"|[(0, 3, false, false, false, false, 0), (3, 5, true, false, false, false, 0)]|0|0|P|[];[(0, 3, false, false, false, false, 0), (3, 5, true, false, false, false, 0)]|None|None|[]"#,
+        r#""ABC DEF G"|[(0, 1, true, false, false, false, 0), (1, 2, true, true, false, false, 0), (2, 3, false, false, false, false, 0), (3, 5, true, false, false, false, 0), (5, 6, false, false, false, false, 0), (6, 7, true, false, false, false, 0)]|0|0|P|[];"ABC DEF G"|[(0, 1, true, false, false, false, 0), (1, 2, true, true, false, false, 0), (2, 3, false, false, false, false, 0), (3, 5, true, false, false, false, 0), (5, 6, false, false, false, false, 0), (6, 7, true, false, false, false, 0)]|0|0|P|[];[(0, 1, true, false, false, false, 0), (1, 2, true, true, false, false, 0), (2, 3, false, false, false, false, 0), (3, 5, true, false, false, false, 0), (5, 6, false, false, false, false, 0), (6, 7, true, false, false, false, 0)]|None|None|[]"#,
+        r#""xy z"|[(0, 1, true, false, false, false, 0), (1, 2, true, false, false, false, 0)]|0|0|P|[];"xy z"|[(0, 1, true, false, false, false, 0), (1, 2, true, false, false, false, 0)]|0|0|P|[];[(0, 1, true, false, false, false, 0), (1, 2, true, false, false, false, 0)]|None|None|[]"#,
+        r#""Аa Бb Вc"|[]|0|0|P|[];"Аa Бb Вc"|[]|0|0|P|[];[]|None|None|[]"#,
+        r#""AV JK L"|[]|0|0|P|[];"AV JK L"|[]|0|0|P|[];[]|None|None|[]"#,
+        r#""TU"|[]|0|2|P|[];"![image](image.png) T![image](image.png) U"|[]|0|2|P|[];[]|None|None|[]"#,
+        r#""ünï after"|[(0, 5, true, false, false, false, 0)]|0|0|P|[(0, 5, "https://e.x/")];"ünï after"|[(0, 5, true, false, false, false, 0)]|0|0|P|[(0, 5, "https://e.x/")];[(0, 5, true, false, false, false, 0)]|None|None|[(0, 5, "https://e.x/")]"#,
+        r#""HeadFoot Body"|[(0, 4, true, false, false, false, 0)]|0|0|P|[];"HeadFoot Body"|[(0, 4, true, false, false, false, 0)]|0|0|P|[];[(0, 4, true, false, false, false, 0)]|Some("Head")|Some("Foot")|[]"#,
+        r#""a bc"|[(0, 1, true, false, false, false, 0), (1, 3, false, false, false, false, 0), (3, 4, false, true, false, false, 0)]|0|0|P|[];"a bc"|[(0, 1, true, false, false, false, 0), (1, 3, false, false, false, false, 0), (3, 4, false, true, false, false, 0)]|0|0|P|[];[(0, 1, true, false, false, false, 0), (1, 4, false, false, false, false, 0), (4, 5, false, true, false, false, 0)]|None|None|[]"#,
+        r#""xy"|[(0, 1, false, false, false, false, 0), (1, 2, true, false, false, false, 0)]|0|0|P|[];"xy"|[(0, 1, false, false, false, false, 0), (1, 2, true, false, false, false, 0)]|0|0|P|[];[(0, 1, false, false, false, false, 0), (1, 2, true, false, false, false, 0)]|None|None|[]"#,
+        r#""rs tuvw"|[(0, 2, false, false, false, false, 2), (2, 4, false, false, false, false, 0), (4, 5, false, false, true, false, 0), (5, 6, false, false, false, false, 0), (6, 7, false, false, false, true, 0)]|0|0|P|[];"rs tuvw"|[(0, 2, false, false, false, false, 2), (2, 4, false, false, false, false, 0), (4, 5, false, false, true, false, 0), (5, 6, false, false, false, false, 0), (6, 7, false, false, false, true, 0)]|0|0|P|[];[(0, 2, false, false, false, false, 2), (2, 4, false, false, false, false, 0), (4, 5, false, false, true, false, 0), (5, 6, false, false, false, false, 0), (6, 7, false, false, false, true, 0)]|None|None|[]"#,
+    ]
+    .iter()
+    .map(|digest| digest.replace("|P|", &format!("|{PARAGRAPH}|")))
+    .collect();
+    let actual: Vec<String> = scope_cases().iter().map(|case| scope_digest(case)).collect();
+    assert_eq!(actual, expected, "\n{}", actual.join("\n"));
+}

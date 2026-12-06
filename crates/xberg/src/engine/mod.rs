@@ -124,12 +124,18 @@ impl Engine {
     ///
     /// Also returns the typed omissions of this extraction (fixed limits and unreadable parts
     /// met at a known place), collected on this thread only, in canonical order.
+    ///
+    /// Decoded PDF bytes spend `security_limits.max_iterations`, one unit per byte. `holding_bytes`
+    /// bounds what the extraction owns at once (its input copy, the native PDF source copy, held
+    /// decoded PDF streams and XML trees); `None` counts nothing. Past either the document is
+    /// rejected (work limit, size limit); an allocation refused below them is reported as I/O.
     #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
     pub fn extract_bytes_inline(
         &self,
         runtime: &tokio::runtime::Runtime,
         input: ExtractInput,
         config: &ExtractionConfig,
+        holding_bytes: Option<u64>,
     ) -> Result<(ExtractionResult, Vec<crate::types::ExtractionOmission>)> {
         if input.kind != crate::core::config::ExtractInputKind::Bytes
             || runtime.handle().runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread
@@ -138,9 +144,14 @@ impl Engine {
                 "inline extraction accepts one bytes input on a current-thread runtime".to_string(),
             ));
         }
+        let input_bytes = input.bytes.as_ref().map_or(0, |bytes| bytes.capacity() as u64);
         let run = || runtime.block_on(self.extract_on_current_stack(input, config));
-        let ((result, native), mut omissions) =
-            crate::core::diagnostics::collect_omissions(|| crate::core::runtime::with_inline(|| native_pdf_omissions(run)));
+        let work = config.security_limits.as_ref().map(|limits| limits.max_iterations as u64);
+        let ((result, native), mut omissions) = crate::core::diagnostics::collect_omissions(|| {
+            crate::core::runtime::with_inline(|| {
+                native_pdf_omissions(|| with_document_budget(work, holding_bytes, input_bytes, run))
+            })
+        });
         omissions.extend(native);
         omissions.sort_unstable();
         omissions.dedup();
@@ -488,6 +499,30 @@ where
     future
 }
 
+/// Run one inline extraction under its document allowances: `work` decoded PDF bytes and
+/// `holding` bytes owned at once (the input copy is charged first). A run that overran either is
+/// that document's rejection (WORK or LIMIT, whichever ran out first) even where a parser kept
+/// going past the failed step; a panic or an unattributed failure of the same run still stops the
+/// operation instead.
+#[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
+fn with_document_budget<T>(
+    work: Option<u64>,
+    holding: Option<u64>,
+    input_bytes: u64,
+    run: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    use crate::error::FailureCause as C;
+    let (result, overrun) = xberg_document_budget::with_budget(work, holding, || {
+        let _input = xberg_document_budget::Held::new(input_bytes)?;
+        run()
+    });
+    match (result, overrun) {
+        (Err(error), _) if matches!(error.failure_cause(), C::TaskPanicked | C::Unknown) => Err(error),
+        (_, Some(overrun)) => Err(overrun.into()),
+        (result, None) => result,
+    }
+}
+
 /// Run `f` capturing the native PDF parser's free-function warnings on this thread, and return the
 /// limit-caused omissions among them. Other warning categories carry no omission and are dropped.
 #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
@@ -546,13 +581,133 @@ mod tests {
         let refused = |result: Result<(ExtractionResult, Vec<crate::types::ExtractionOmission>)>| {
             matches!(result, Err(crate::XbergError::Validation { .. }))
         };
-        assert!(refused(engine.extract_bytes_inline(&multi, text(), &config)));
-        assert!(refused(engine.extract_bytes_inline(&current, ExtractInput::from_uri("a.txt"), &config)));
-        let (result, omissions) = engine.extract_bytes_inline(&current, text(), &config).unwrap();
+        assert!(refused(engine.extract_bytes_inline(&multi, text(), &config, None)));
+        assert!(refused(engine.extract_bytes_inline(&current, ExtractInput::from_uri("a.txt"), &config, None)));
+        let (result, omissions) = engine.extract_bytes_inline(&current, text(), &config, None).unwrap();
         assert!(omissions.is_empty());
         assert_eq!(result.results.len(), 1);
         assert!(result.errors.is_empty());
         assert!(!crate::core::runtime::inline(), "the inline mark ends with the call");
+    }
+
+    /// One page whose only content stream is ASCIIHex-filtered, so its text needs a decode.
+    #[cfg(feature = "pdf")]
+    fn hex_content_pdf(text: &str) -> Vec<u8> {
+        padded_hex_content_pdf(text, 0)
+    }
+
+    /// `hex_content_pdf` with a comment line of `pad` bytes after the header.
+    #[cfg(feature = "pdf")]
+    fn padded_hex_content_pdf(text: &str, pad: usize) -> Vec<u8> {
+        let content = format!("BT /F1 12 Tf 72 720 Td ({text}) Tj ET");
+        let hex: String = content.bytes().map(|b| format!("{b:02X}")).collect::<String>() + ">";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+             /Resources << /Font << /F1 5 0 R >> >> >>"
+                .to_string(),
+            format!("<< /Length {} /Filter /ASCIIHexDecode >>\nstream\n{hex}\nendstream", hex.len()),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        ];
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        if pad > 0 {
+            pdf.push(b'%');
+            pdf.resize(pdf.len() + pad, b'x');
+            pdf.push(b'\n');
+        }
+        let mut offsets = Vec::new();
+        for (index, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", index + 1).as_bytes());
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+        for offset in offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).as_bytes(),
+        );
+        pdf
+    }
+
+    /// The page decode failure is swallowed inside the PDF extractor, yet a run past the
+    /// allowance is still the document's typed work rejection; within it the text is unchanged.
+    #[cfg(all(feature = "pdf", not(target_arch = "wasm32")))]
+    #[test]
+    fn inline_pdf_decode_work_reaches_the_caller_typed() {
+        let engine = Engine::new_default();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let pdf = hex_content_pdf("decode work words");
+        let run = |work: Option<usize>| {
+            let mut config = ExtractionConfig::default();
+            config.security_limits = work.map(|max_iterations| crate::extractors::security::SecurityLimits {
+                max_iterations,
+                ..Default::default()
+            });
+            let input = ExtractInput::from_bytes(pdf.clone(), "application/pdf", None);
+            engine.extract_bytes_inline(&runtime, input, &config, None)
+        };
+        let unlimited = run(None).unwrap().0.results.remove(0).content;
+        assert!(unlimited.contains("decode work words"), "{unlimited}");
+        assert_eq!(run(Some(1_000_000)).unwrap().0.results.remove(0).content, unlimited);
+
+        let error = run(Some(10)).expect_err("the content stream decodes past 10 bytes");
+        assert_eq!(error.failure_cause(), crate::error::FailureCause::WorkLimit, "{error}");
+        assert!(error.to_string().contains("work allowance"), "{error}");
+    }
+
+    /// What an inline PDF extraction holds at once (input copy, native source copy, decoded page
+    /// content) is charged to the holding allowance and returned when it ends. The smallest admitting
+    /// allowance holds at least the one source copy; one byte less is the document's size limit,
+    /// reached through the same typed path whichever stage refused; within it the text is unchanged.
+    #[cfg(all(feature = "pdf", not(target_arch = "wasm32")))]
+    #[test]
+    fn inline_pdf_holding_is_charged_while_held_and_past_it_is_a_size_limit() {
+        let engine = Engine::new_default();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let pdf = hex_content_pdf("held words");
+        let config = ExtractionConfig::default();
+        let run = |holding: Option<u64>| {
+            let input = ExtractInput::from_bytes(pdf.clone(), "application/pdf", None);
+            engine.extract_bytes_inline(&runtime, input, &config, holding)
+        };
+        let unlimited = run(None).unwrap().0.results.remove(0).content;
+        assert!(unlimited.contains("held words"), "{unlimited}");
+        let (mut low, mut high) = (0u64, 1u64 << 24);
+        while low < high {
+            let mid = (low + high) / 2;
+            if run(Some(mid)).is_ok() { high = mid } else { low = mid + 1 }
+        }
+        assert!(low >= pdf.len() as u64, "the source is held: {low}");
+        assert_eq!(run(Some(low)).unwrap().0.results.remove(0).content, unlimited);
+        let error = run(Some(low - 1)).expect_err("one byte short of what the extraction holds at once");
+        assert_eq!(error.failure_cause(), crate::error::FailureCause::SizeLimit, "{error}");
+        assert!(xberg_document_budget::holding_left().unwrap().is_none(), "the allowance closes with the call");
+    }
+
+    /// The PDF path owns one copy of its source: the moved-in input, which the reader and the
+    /// page count share; with the source dominating what is held, the smallest admitting
+    /// allowance lies in [n, n + n/4), where a second copy would need at least 2n.
+    #[cfg(all(feature = "pdf", not(target_arch = "wasm32")))]
+    #[test]
+    fn inline_pdf_holds_one_source_copy() {
+        let engine = Engine::new_default();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let pdf = padded_hex_content_pdf("padded words", 256 * 1024);
+        let config = ExtractionConfig::default();
+        let admits = |holding: u64| {
+            let input = ExtractInput::from_bytes(pdf.clone(), "application/pdf", None);
+            engine.extract_bytes_inline(&runtime, input, &config, Some(holding)).is_ok()
+        };
+        let (mut low, mut high) = (0u64, 1u64 << 24);
+        while low < high {
+            let mid = (low + high) / 2;
+            if admits(mid) { high = mid } else { low = mid + 1 }
+        }
+        let n = pdf.len() as u64;
+        assert!((n..n + n / 4).contains(&low), "needs {low} for a source of {n}");
     }
 
     #[test]

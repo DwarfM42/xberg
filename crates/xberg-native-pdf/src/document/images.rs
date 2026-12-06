@@ -330,7 +330,7 @@ impl PdfDocument {
             reason: "Page is not a dictionary".to_string(),
         })?;
 
-        let content_data = self.get_page_content_data(page_index)?;
+        let content_data = self.cached_page_content(page_index)?;
 
         let resources = match page_dict.get("Resources") {
             Some(res) => {
@@ -605,10 +605,12 @@ impl PdfDocument {
 
         let cached_stream = self.xobject_stream_cache.lock_or_recover().get(&xobject_ref).cloned();
         let stream_data = if let Some(cached) = cached_stream {
-            cached.as_ref().clone()
+            cached
         } else {
             match self.decode_stream_with_encryption(xobject, xobject_ref) {
                 Ok(data) => {
+                    // The cache and this call share one buffer; a hit borrows it without a copy.
+                    let data = std::sync::Arc::new(self.hold_decoded(data)?);
                     const MAX_STREAM_CACHE_BYTES: usize = 50 * 1024 * 1024;
                     let current_bytes = self.xobject_stream_cache_bytes.load(Ordering::Relaxed);
                     if current_bytes + data.len() <= MAX_STREAM_CACHE_BYTES {
@@ -616,7 +618,7 @@ impl PdfDocument {
                             .store(current_bytes + data.len(), Ordering::Relaxed);
                         self.xobject_stream_cache
                             .lock_or_recover()
-                            .insert(xobject_ref, std::sync::Arc::new(data.clone()));
+                            .insert(xobject_ref, std::sync::Arc::clone(&data));
                     }
                     data
                 }
@@ -730,7 +732,7 @@ impl PdfDocument {
             reason: "Page is not a dictionary".to_string(),
         })?;
 
-        let content_data = self.get_page_content_data(page_index)?;
+        let content_data = self.cached_page_content(page_index)?;
 
         let resources = match page_dict.get("Resources") {
             Some(res) => {
@@ -1044,10 +1046,12 @@ impl PdfDocument {
 
         let cached_stream = self.xobject_stream_cache.lock_or_recover().get(&xobject_ref).cloned();
         let stream_data = if let Some(cached) = cached_stream {
-            cached.as_ref().clone()
+            cached
         } else {
             match self.decode_stream_with_encryption(xobject, xobject_ref) {
                 Ok(data) => {
+                    // The cache and this call share one buffer; a hit borrows it without a copy.
+                    let data = std::sync::Arc::new(self.hold_decoded(data)?);
                     const MAX_STREAM_CACHE_BYTES: usize = 50 * 1024 * 1024;
                     let current_bytes = self.xobject_stream_cache_bytes.load(Ordering::Relaxed);
                     if current_bytes + data.len() <= MAX_STREAM_CACHE_BYTES {
@@ -1055,7 +1059,7 @@ impl PdfDocument {
                             .store(current_bytes + data.len(), Ordering::Relaxed);
                         self.xobject_stream_cache
                             .lock_or_recover()
-                            .insert(xobject_ref, std::sync::Arc::new(data.clone()));
+                            .insert(xobject_ref, std::sync::Arc::clone(&data));
                     }
                     data
                 }

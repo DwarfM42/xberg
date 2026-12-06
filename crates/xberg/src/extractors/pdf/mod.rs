@@ -287,7 +287,10 @@ fn enforce_page_limit(content: &[u8], config: &ExtractionConfig) -> Result<()> {
         return Ok(());
     };
 
-    let Some(page_count) = native_page_count(content).or_else(|| lopdf_page_count(content)) else {
+    let native = native_page_count(content);
+    // An allowance the native count already overran stops here; the other reader is not tried.
+    xberg_document_budget::check().map_err(crate::pdf::native::native_budget_error)?;
+    let Some(page_count) = native.or_else(|| lopdf_page_count(content)) else {
         return Ok(());
     };
 
@@ -325,7 +328,9 @@ use crate::plugins::registry::automatic_ocr_backend_is_registered;
 /// in which case the caller falls back to [`lopdf_page_count`].
 #[cfg(feature = "pdf")]
 fn native_page_count(content: &[u8]) -> Option<usize> {
-    xberg_native_pdf::PdfDocument::from_bytes(content.to_vec())
+    // The shared input when there is one; otherwise a copy charged before it is made.
+    let (source, _held) = crate::pdf::native::native_source(content).ok()?;
+    xberg_native_pdf::PdfDocument::from_shared(source)
         .ok()?
         .page_count()
         .ok()
@@ -450,7 +455,8 @@ where
 
 #[cfg(feature = "pdf")]
 fn extract_native_blocking(
-    content: Vec<u8>,
+    content: bytes::Bytes,
+    held: xberg_document_budget::Held,
     config: ExtractionConfig,
     #[cfg(feature = "layout-detection")] layout_images: Option<Vec<image::RgbImage>>,
     #[cfg(feature = "layout-detection")] layout_results: Option<Vec<crate::pdf::structure::types::PageLayoutResult>>,
@@ -470,14 +476,15 @@ fn extract_native_blocking(
         .unwrap_or(&[]);
     let raw_compatibility_signal = raw_pdf_needs_lopdf_compatibility_pass(&content);
     let compatibility_data = raw_compatibility_signal.then(|| extract_lopdf_compatibility_data(&content));
-    let mut native_document = crate::pdf::native::NativeDocument::open_bytes_with_passwords(&content, passwords)?;
+    // The reader takes over this copy and its charge; it is never copied again.
+    let mut native_document = crate::pdf::native::NativeDocument::open_owned(content, held, passwords)?;
 
     let compatibility_data = match compatibility_data {
         Some(data) => Some(data),
         None if parsed_pdf_needs_lopdf_compatibility_pass(&native_document) => {
-            drop(native_document);
+            let (content, held) = native_document.into_source();
             let data = extract_lopdf_compatibility_data(&content);
-            native_document = crate::pdf::native::NativeDocument::open_bytes_with_passwords(&content, passwords)?;
+            native_document = crate::pdf::native::NativeDocument::open_owned(content, held, passwords)?;
             Some(data)
         }
         None => None,
@@ -3031,7 +3038,8 @@ impl PdfExtractor {
             mut markdown_rendered_pages,
         ) = layout_runner::maybe_run_layout_for_markdown_with_pages(content, config, layout_pages).await;
 
-        let blocking_content = content.to_vec();
+        // The native reader keeps the shared input itself, or else one charged copy.
+        let (blocking_content, blocking_held) = crate::pdf::native::native_source(content)?;
         let blocking_config = config.clone();
         #[cfg(feature = "layout-detection")]
         let region_text_layout = layout_pages
@@ -3049,6 +3057,7 @@ impl PdfExtractor {
         let native_output = spawn_pdf_blocking(move || {
             extract_native_blocking(
                 blocking_content,
+                blocking_held,
                 blocking_config,
                 #[cfg(feature = "layout-detection")]
                 markdown_layout_images,
