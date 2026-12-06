@@ -691,28 +691,44 @@ impl PdfDocument {
                     span.bbox.width / n as f32
                 }
             };
-            let mut offs = vec![0.0f32; n];
-            let mut last: Option<(usize, f32)> = None;
-            for k in 0..n {
-                if let Some(x) = assigned[k] {
-                    offs[k] = x;
-                    last = Some((k, x));
-                } else if let Some((lk, lx)) = last {
-                    let acc: f32 = (lk..k).map(width_at).sum();
-                    offs[k] = lx + acc;
-                }
-            }
-            if assigned[0].is_none()
-                && let Some(fk) = assigned.iter().position(|a| a.is_some())
-            {
-                let fx = assigned[fk].unwrap();
-                for k in 0..fk {
-                    let acc: f32 = (k..fk).map(width_at).sum();
-                    offs[k] = fx - acc;
-                }
-            }
-            span.char_x_offsets = offs;
+            span.char_x_offsets = Self::interpolate_glyph_offsets(&assigned, width_at);
         }
+    }
+
+    /// Each glyph's x offset: an anchored glyph's own, an unanchored one the nearest preceding
+    /// anchor plus the widths between them, and one before the first anchor that anchor minus
+    /// the widths between them.
+    pub(super) fn interpolate_glyph_offsets(assigned: &[Option<f32>], width_at: impl Fn(usize) -> f32) -> Vec<f32> {
+        let n = assigned.len();
+        let mut offs = vec![0.0f32; n];
+        // The widths after an anchor are summed from the anchor in glyph order, starting from the
+        // empty sum, so carrying the sum forward adds the same terms in the same order as summing
+        // `lk..k` afresh for every glyph — the same bits, one width per glyph. ~keep
+        let empty_sum: f32 = std::iter::empty::<f32>().sum();
+        let mut last: Option<f32> = None;
+        let mut acc = empty_sum;
+        for k in 0..n {
+            if let Some(x) = assigned[k] {
+                offs[k] = x;
+                last = Some(x);
+                acc = empty_sum;
+            } else if let Some(lx) = last {
+                acc += width_at(k - 1);
+                offs[k] = lx + acc;
+            }
+        }
+        if assigned.first().is_some_and(Option::is_none)
+            && let Some(fk) = assigned.iter().position(|a| a.is_some())
+        {
+            let fx = assigned[fk].unwrap();
+            // Each leading sum runs from its glyph up to the anchor; carrying one sum back from the
+            // anchor would add the same widths in the reverse order and change the bits. ~keep
+            for k in 0..fk {
+                let acc: f32 = (k..fk).map(&width_at).sum();
+                offs[k] = fx - acc;
+            }
+        }
+        offs
     }
 
     /// Fold a one-char spacing-diacritic span into the following

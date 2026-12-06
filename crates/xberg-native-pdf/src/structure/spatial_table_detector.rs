@@ -1149,6 +1149,119 @@ fn is_regular_lattice(cols: &[ColumnCluster]) -> bool {
     on_pitch + 2 >= gaps.len()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many row centres and edge clusters the text-edge column detector compared, to bound its work.
+    static TEXT_EDGE_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Each position's row: the first row (in creation order) whose centre lies within `row_tol`, or
+/// a new row centred on it. Centres never move once made.
+fn assign_text_rows(ys: impl Iterator<Item = f32>, row_tol: f32) -> Vec<usize> {
+    // A rounded `|y - c|` below `row_tol` needs the exact distance below it (rounding is
+    // monotone), so `y / row_tol` and `c / row_tol`, taken in f64, floor at most two apart while
+    // distinct values can be that close; larger values that close are equal and share a bucket.
+    // So index the centres by that bucket, test in full the rows of the five buckets around each
+    // position, and keep the lowest-numbered match: the first row in creation order, as the scan
+    // of every row found. A non-finite position or centre matches nothing, as in the scan, so it
+    // stays out of the index. Centres of one bucket are the tolerance apart (a later one did not
+    // match the earlier), so a position tests a handful of rows, not every row. ~keep
+    let bucket = |v: f32| (f64::from(v) / f64::from(row_tol)).floor() as i64;
+    let mut row_ids: Vec<usize> = Vec::new();
+    let mut row_centres: Vec<f32> = Vec::new();
+    let mut by_bucket: HashMap<i64, Vec<usize>> = HashMap::new();
+    for y in ys {
+        let mut assigned: Option<usize> = None;
+        if y.is_finite() {
+            let at = bucket(y);
+            for near in -2..=2_i64 {
+                for &rid in by_bucket.get(&at.saturating_add(near)).into_iter().flatten() {
+                    #[cfg(test)]
+                    TEXT_EDGE_COMPARISONS.with(|count| count.set(count.get() + 1));
+                    if (y - row_centres[rid]).abs() < row_tol && assigned.is_none_or(|first| rid < first) {
+                        assigned = Some(rid);
+                    }
+                }
+            }
+        }
+        match assigned {
+            Some(rid) => row_ids.push(rid),
+            None => {
+                let rid = row_centres.len();
+                row_ids.push(rid);
+                row_centres.push(y);
+                if y.is_finite() {
+                    by_bucket.entry(bucket(y)).or_default().push(rid);
+                }
+            }
+        }
+    }
+    row_ids
+}
+
+/// A cluster of span edges at one x: its running mean, its size and the rows of its edges.
+struct XCluster {
+    x_center: f32,
+    count: usize,
+    rows: Vec<usize>,
+}
+
+/// Cluster x-sorted `(x, row)` edges: each edge joins the first cluster (in creation order) whose
+/// running mean lies within `snap_tolerance` and moves that mean, or starts a new cluster.
+fn cluster_sorted_edges(edge_obs: &[(f32, usize)], snap_tolerance: f32) -> Vec<XCluster> {
+    // The edges ascend with NaN last (`safe_float_cmp`). Once `x - mean` reaches the snap for a
+    // non-NaN x, no later x matches that cluster (a rounded subtraction never falls as its first
+    // operand rises), so it takes no edge and its mean stays: it is out for good. Drop such
+    // clusters from the scan as it passes them, keeping the rest in creation order, so the first
+    // match is the one the scan of every cluster found, from a handful of tests per edge. A NaN
+    // edge matches nothing and drops nothing; a NaN mean never matches. ~keep
+    let mut x_clusters: Vec<XCluster> = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    for &(x, rid) in edge_obs {
+        let mut found = None;
+        if !x.is_nan() {
+            let mut kept = 0usize;
+            let mut at = 0usize;
+            while at < open.len() {
+                let c = open[at];
+                #[cfg(test)]
+                TEXT_EDGE_COMPARISONS.with(|count| count.set(count.get() + 1));
+                let mean = x_clusters[c].x_center;
+                if (x - mean).abs() < snap_tolerance {
+                    found = Some(c);
+                    break;
+                }
+                if x - mean < snap_tolerance {
+                    open[kept] = c;
+                    kept += 1;
+                }
+                at += 1;
+            }
+            open.drain(kept..at);
+        }
+        match found {
+            Some(c) => {
+                let cl = &mut x_clusters[c];
+                let n = cl.count as f32;
+                cl.x_center = cl.x_center * (n / (n + 1.0)) + x / (n + 1.0);
+                cl.count += 1;
+                cl.rows.push(rid);
+            }
+            None => {
+                if !x.is_nan() {
+                    open.push(x_clusters.len());
+                }
+                x_clusters.push(XCluster {
+                    x_center: x,
+                    count: 1,
+                    rows: vec![rid],
+                });
+            }
+        }
+    }
+    x_clusters
+}
+
 fn detect_text_edge_columns(spans: &[TextSpan], config: &TableDetectionConfig) -> Vec<ColumnCluster> {
     if spans.is_empty() {
         return Vec::new();
@@ -1159,25 +1272,7 @@ fn detect_text_edge_columns(spans: &[TextSpan], config: &TableDetectionConfig) -
 
     let row_tol = config.row_tolerance;
 
-    let mut row_ids: Vec<usize> = Vec::with_capacity(spans.len());
-    let mut row_centres: Vec<f32> = Vec::new();
-    for span in spans {
-        let y = span.bbox.center().y;
-        let mut assigned = None;
-        for (rid, rc) in row_centres.iter().enumerate() {
-            if (y - rc).abs() < row_tol {
-                assigned = Some(rid);
-                break;
-            }
-        }
-        match assigned {
-            Some(rid) => row_ids.push(rid),
-            None => {
-                row_ids.push(row_centres.len());
-                row_centres.push(y);
-            }
-        }
-    }
+    let row_ids = assign_text_rows(spans.iter().map(|span| span.bbox.center().y), row_tol);
 
     let mut edge_obs: Vec<(f32, usize)> = Vec::with_capacity(spans.len() * 2);
     for (i, span) in spans.iter().enumerate() {
@@ -1187,33 +1282,7 @@ fn detect_text_edge_columns(spans: &[TextSpan], config: &TableDetectionConfig) -
     // Sort by X for deterministic clustering. ~keep
     edge_obs.sort_by(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
 
-    struct XCluster {
-        x_center: f32,
-        count: usize,
-        rows: Vec<usize>,
-    }
-
-    let mut x_clusters: Vec<XCluster> = Vec::new();
-    for &(x, rid) in &edge_obs {
-        let mut found = false;
-        for cl in &mut x_clusters {
-            if (x - cl.x_center).abs() < snap_tolerance {
-                let n = cl.count as f32;
-                cl.x_center = cl.x_center * (n / (n + 1.0)) + x / (n + 1.0);
-                cl.count += 1;
-                cl.rows.push(rid);
-                found = true;
-                break;
-            }
-        }
-        if !found {
-            x_clusters.push(XCluster {
-                x_center: x,
-                count: 1,
-                rows: vec![rid],
-            });
-        }
-    }
+    let mut x_clusters = cluster_sorted_edges(&edge_obs, snap_tolerance);
 
     let mut edges: Vec<f32> = Vec::new();
     for cl in &mut x_clusters {
@@ -7704,6 +7773,99 @@ mod tests {
             cells.swap(i, next() % (i + 1));
         }
         cells
+    }
+
+    /// Rows go to the first row whose fixed centre is within the tolerance, and x-sorted edges to
+    /// the first cluster whose moving mean is within the snap, as a scan of every row and every
+    /// cluster in creation order decides — fixed bit for bit against that scan on positions at the
+    /// tolerance edges, far, infinite and NaN; the comparisons grow with the spans, not their square.
+    #[test]
+    fn text_rows_and_edge_clusters_are_the_first_in_creation_order() {
+        let rows_by_scan = |ys: &[f32], tol: f32| -> Vec<usize> {
+            let (mut ids, mut centres) = (Vec::new(), Vec::<f32>::new());
+            for &y in ys {
+                match centres.iter().position(|c| (y - c).abs() < tol) {
+                    Some(rid) => ids.push(rid),
+                    None => {
+                        ids.push(centres.len());
+                        centres.push(y);
+                    }
+                }
+            }
+            ids
+        };
+        let clusters_by_scan = |edges: &[(f32, usize)], snap: f32| -> Vec<(u32, usize, Vec<usize>)> {
+            let mut clusters: Vec<(f32, usize, Vec<usize>)> = Vec::new();
+            for &(x, rid) in edges {
+                match clusters.iter_mut().find(|c| (x - c.0).abs() < snap) {
+                    Some(c) => {
+                        let n = c.1 as f32;
+                        c.0 = c.0 * (n / (n + 1.0)) + x / (n + 1.0);
+                        c.1 += 1;
+                        c.2.push(rid);
+                    }
+                    None => clusters.push((x, 1, vec![rid])),
+                }
+            }
+            clusters.into_iter().map(|(x, n, rows)| (x.to_bits(), n, rows)).collect()
+        };
+        let clusters = |edges: &[(f32, usize)], snap: f32| -> Vec<(u32, usize, Vec<usize>)> {
+            cluster_sorted_edges(edges, snap)
+                .into_iter()
+                .map(|c| (c.x_center.to_bits(), c.count, c.rows))
+                .collect()
+        };
+
+        // 16.0 is exactly the tolerance from 13.0's row, so it opens a third row. ~keep
+        assert_eq!(assign_text_rows([10.0, 12.9, 13.0, 7.1, 16.0].into_iter(), 3.0), vec![0, 0, 1, 0, 2]);
+        assert_eq!(
+            clusters(&[(1.0, 0), (2.0, 1), (4.5, 2), (5.0, 3), (9.0, 4)], 3.0),
+            // 4.5 is exactly the snap from the mean 1.5, so it starts the second cluster. ~keep
+            vec![(1.5_f32.to_bits(), 2, vec![0, 1]), (4.75_f32.to_bits(), 2, vec![2, 3]), (9.0_f32.to_bits(), 1, vec![4])]
+        );
+
+        let mut state = 23_u64;
+        let mut next = || {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        for case in 0..300 {
+            let n = (next() % 200) as usize;
+            let mut values: Vec<f32> = (0..n)
+                .map(|_| match next() % 10 {
+                    0 => 3.0 * (next() % 7) as f32,
+                    1 => 1.0e6 + (next() % 9) as f32 * 0.5,
+                    2 => 4.0e7 + (next() % 9) as f32 * 4.0,
+                    3 if next() % 3 == 0 => f32::NAN,
+                    4 if next() % 3 == 0 => f32::INFINITY,
+                    5 => -0.0,
+                    _ => (next() % 3000) as f32 * 0.25,
+                })
+                .collect();
+            for tol in [3.0_f32, 0.5, 10.0] {
+                assert_eq!(
+                    assign_text_rows(values.iter().copied(), tol),
+                    rows_by_scan(&values, tol),
+                    "case {case}, tol {tol}"
+                );
+            }
+            values.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+            let edges: Vec<(f32, usize)> = values.iter().enumerate().map(|(i, &x)| (x, i % 17)).collect();
+            for snap in [3.0_f32, 0.5, 10.0] {
+                assert_eq!(clusters(&edges, snap), clusters_by_scan(&edges, snap), "case {case}, snap {snap}");
+            }
+        }
+
+        // A text page of 1,000 lines with 2,000 scattered edges.
+        let ys: Vec<f32> = (0..1000).map(|i| i as f32 * 14.0).collect();
+        let edges: Vec<(f32, usize)> = (0..2000).map(|i| (i as f32 * 4.0, i % 1000)).collect();
+        TEXT_EDGE_COMPARISONS.with(|count| count.set(0));
+        assign_text_rows(ys.iter().copied(), 3.0);
+        cluster_sorted_edges(&edges, 3.0);
+        eprintln!(
+            "row and cluster comparisons for 1000 lines, 2000 edges: {}",
+            TEXT_EDGE_COMPARISONS.with(std::cell::Cell::get)
+        );
     }
 
     /// The grouping returns the components of every shared edge, whatever pairs it skips, and

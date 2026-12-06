@@ -2161,11 +2161,22 @@ impl PdfDocument {
         // ready blocks are drained in reading order (top-left first) for
         // a stable result, matching the old seed order. ~keep
         let mut result_blocks: Vec<usize> = Vec::with_capacity(nb);
+        // The edges grow with the blocks squared, so their lists are held against the document's
+        // holding allowance as they grow; an overrun is remembered and rejects the document, and
+        // no order is made from part of the graph. Declared before `preds` to return its charge
+        // after them. ~keep
+        let mut edges_held = xberg_document_budget::Held::none();
         let mut preds: Vec<Vec<usize>> = vec![Vec::new(); nb];
         let mut indegree: Vec<usize> = vec![0; nb];
         for a in 0..nb {
             for b in 0..nb {
                 if a != b && before(&blocks[a], &blocks[b]) {
+                    // An allocator refusal falls to the push below and stops as it always did. ~keep
+                    if let Err(xberg_document_budget::GrowError::Limit(_)) =
+                        xberg_document_budget::reserve(&mut preds[a], 1, &mut edges_held)
+                    {
+                        return None;
+                    }
                     preds[a].push(b);
                     indegree[b] += 1;
                 }

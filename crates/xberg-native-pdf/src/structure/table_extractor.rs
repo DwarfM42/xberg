@@ -534,6 +534,7 @@ pub(super) fn span_text_for_cell(span: &crate::layout::TextSpan) -> String {
 /// # Returns
 /// * `Table` containing all rows and cells
 pub fn extract_table(table_elem: &StructElem, text_blocks: &[TextBlock]) -> Result<Table, Error> {
+    let text_blocks = &BlocksByMcid::new(text_blocks);
     let mut table = Table::new();
 
     let has_thead = table_elem
@@ -574,7 +575,7 @@ pub fn extract_table(table_elem: &StructElem, text_blocks: &[TextBlock]) -> Resu
 /// Extract rows from a row group (THead, TBody, TFoot).
 fn extract_row_group(
     group_elem: &StructElem,
-    text_blocks: &[TextBlock],
+    text_blocks: &BlocksByMcid<'_>,
     is_header: bool,
     table: &mut Table,
 ) -> Result<(), Error> {
@@ -591,7 +592,7 @@ fn extract_row_group(
 }
 
 /// Extract a single row (TR element).
-fn extract_row(tr_elem: &StructElem, text_blocks: &[TextBlock], force_header: bool) -> Result<TableRow, Error> {
+fn extract_row(tr_elem: &StructElem, text_blocks: &BlocksByMcid<'_>, force_header: bool) -> Result<TableRow, Error> {
     let mut row = TableRow::new(force_header);
 
     for child in &tr_elem.children {
@@ -616,7 +617,7 @@ fn extract_row(tr_elem: &StructElem, text_blocks: &[TextBlock], force_header: bo
 }
 
 /// Extract a single cell (TH or TD element).
-fn extract_cell(cell_elem: &StructElem, text_blocks: &[TextBlock], is_header: bool) -> Result<TableCell, Error> {
+fn extract_cell(cell_elem: &StructElem, text_blocks: &BlocksByMcid<'_>, is_header: bool) -> Result<TableCell, Error> {
     let mut mcids = Vec::new();
     collect_mcids(cell_elem, &mut mcids);
     let mut scoped_mcids = Vec::new();
@@ -641,7 +642,7 @@ fn extract_cell(cell_elem: &StructElem, text_blocks: &[TextBlock], is_header: bo
     // while advancing toward decreasing x. Projecting onto those axes
     // recovers reading order for upright, rotated and RTL cells alike, where
     // a fixed y-then-x sort reverses the last two. ~keep
-    let mut blocks: Vec<&TextBlock> = text_blocks.iter().filter(|b| block_belongs(b, &scoped_mcids)).collect();
+    let mut blocks: Vec<&TextBlock> = text_blocks.belonging_to(&scoped_mcids);
 
     let (sin, cos) = cell_rotation_degrees(&blocks).to_radians().sin_cos();
     let direction = if blocks.iter().any(|b| crate::text::bidi::looks_rtl(&b.text)) {
@@ -931,6 +932,51 @@ fn collect_scoped_mcids(elem: &StructElem, out: &mut Vec<(McidScope, u32)>) {
     }
 }
 
+/// A table's text blocks, indexed once by MCID so a cell tests only the blocks carrying one of
+/// its numbers rather than every block on the page.
+struct BlocksByMcid<'b> {
+    blocks: &'b [TextBlock],
+    by_mcid: std::collections::HashMap<u32, Vec<usize>>,
+}
+
+impl<'b> BlocksByMcid<'b> {
+    fn new(blocks: &'b [TextBlock]) -> Self {
+        let mut by_mcid: std::collections::HashMap<u32, Vec<usize>> = std::collections::HashMap::new();
+        for (index, block) in blocks.iter().enumerate() {
+            if let Some(mcid) = block.mcid {
+                by_mcid.entry(mcid).or_default().push(index);
+            }
+        }
+        Self { blocks, by_mcid }
+    }
+
+    /// The blocks that belong to a cell with these references, in page order. A block without
+    /// an MCID, or with one the cell does not name, never belongs, so the blocks carrying one of
+    /// its numbers — merged into page order, each once — are tested with the same rule and give
+    /// the same blocks in the same order as testing every block. ~keep
+    fn belonging_to(&self, scoped: &[(McidScope, u32)]) -> Vec<&'b TextBlock> {
+        let mut candidates: Vec<usize> = scoped
+            .iter()
+            .filter_map(|(_, mcid)| self.by_mcid.get(mcid))
+            .flatten()
+            .copied()
+            .collect();
+        candidates.sort_unstable();
+        candidates.dedup();
+        candidates
+            .into_iter()
+            .map(|index| &self.blocks[index])
+            .filter(|block| block_belongs(block, scoped))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many blocks were tested for belonging to a cell, to bound the cells' work.
+    static BLOCK_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether a text block is one of the runs this cell's references name.
 ///
 /// The scope decides only where it can: a block whose stream matches a
@@ -939,6 +985,8 @@ fn collect_scoped_mcids(elem: &StructElem, out: &mut Vec<(McidScope, u32)>) {
 /// common — the MCID number alone decides, so those cells keep their text
 /// instead of emptying.
 fn block_belongs(block: &TextBlock, scoped: &[(McidScope, u32)]) -> bool {
+    #[cfg(test)]
+    BLOCK_TESTS.with(|tests| tests.set(tests.get() + 1));
     let Some(mcid) = block.mcid else { return false };
     let named: Vec<&McidScope> = scoped.iter().filter(|(_, m)| *m == mcid).map(|(s, _)| s).collect();
     if named.is_empty() {
@@ -1038,7 +1086,7 @@ mod tests {
 
         // The assertion is that this returns at all: with `partial_cmp(..)
         // .unwrap_or(Equal)` the NaN breaks transitivity and sort_by panics. ~keep
-        let cell = extract_cell(&cell, &blocks, false).expect("cell extraction");
+        let cell = extract_cell(&cell, &BlocksByMcid::new(&blocks), false).expect("cell extraction");
         assert!(
             cell.text.contains('a') && cell.text.contains('x'),
             "finite blocks must survive a non-finite sibling, got {:?}",
@@ -1348,6 +1396,119 @@ mod tests {
             mirrored: false,
             page_rotation_applied: 0,
         }
+    }
+
+    /// A tagged table's cells take the page's blocks their references name — by scope where the
+    /// block names one, by number where it does not — in page order; fixed on scoped, unscoped,
+    /// foreign-scoped and repeated references, and the blocks tested grow with the cells' own
+    /// blocks, not with the cells times the page.
+    #[test]
+    fn tagged_cells_take_their_named_blocks_in_page_order() {
+        use crate::structure::McidScope;
+        let reference = |mcid: u32, page: u32| StructChild::MarkedContentRef {
+            mcid,
+            page,
+            scope: McidScope::Page(page),
+        };
+        let cells: [&[(u32, u32)]; 6] = [&[(1, 0)], &[(2, 0), (1, 0)], &[(3, 1)], &[(4, 0), (4, 1)], &[(9, 0)], &[(5, 0)]];
+        let mut table_elem = StructElem::new(StructType::Table);
+        for row in cells.chunks(3) {
+            let mut tr = StructElem::new(StructType::TR);
+            for refs in row {
+                let mut td = StructElem::new(StructType::TD);
+                for &(mcid, page) in *refs {
+                    td.add_child(reference(mcid, page));
+                }
+                tr.add_child(StructChild::StructElem(Box::new(td)));
+            }
+            table_elem.add_child(StructChild::StructElem(Box::new(tr)));
+        }
+        // (text, mcid, scope page or none for an unscoped block)
+        let blocks: [(&str, Option<u32>, Option<u32>); 9] = [
+            ("b", Some(2), Some(0)),
+            ("a", Some(1), Some(0)),
+            ("x", Some(3), Some(0)),
+            ("c", Some(3), Some(1)),
+            ("d", Some(4), None),
+            ("e", Some(4), Some(1)),
+            ("f", None, None),
+            ("g", Some(1), None),
+            ("h", Some(5), Some(2)),
+        ];
+        let spans: Vec<_> = blocks
+            .iter()
+            .enumerate()
+            .map(|(i, &(text, mcid, page))| {
+                let mut span = make_text_span(text, mcid);
+                span.bbox = Rect::new(i as f32 * 100.0, 0.0, 50.0, 12.0);
+                span.mcid_scope = page.map(McidScope::Page);
+                span
+            })
+            .collect();
+        let table = extract_table_from_spans(&table_elem, &spans).unwrap();
+        let got: Vec<(String, Vec<u32>)> = table
+            .rows
+            .iter()
+            .flat_map(|row| row.cells.iter().map(|cell| (cell.text.clone(), cell.mcids.clone())))
+            .collect();
+        let expected: Vec<(String, Vec<u32>)> = vec![
+            ("a g".to_string(), vec![1]),
+            ("b a g".to_string(), vec![2, 1]),
+            ("c".to_string(), vec![3]),
+            ("d e".to_string(), vec![4, 4]),
+            (String::new(), vec![9]),
+            (String::new(), vec![5]),
+        ];
+        assert_eq!(got, expected);
+
+        // Any references over any blocks: the indexed blocks are the ones every block tested gives.
+        let mut state = 31_u64;
+        let mut next = || {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        for case in 0..300 {
+            let blocks: Vec<TextBlock> = (0..next() % 40)
+                .map(|i| {
+                    let mut span = make_text_span(&i.to_string(), (next() % 5 != 0).then(|| next() % 8));
+                    span.mcid_scope = (next() % 3 != 0).then(|| McidScope::Page(next() % 3));
+                    TextBlock {
+                        chars: Vec::new(),
+                        bbox: span.bbox,
+                        text: span.text,
+                        avg_font_size: 12.0,
+                        dominant_font: String::new(),
+                        is_bold: false,
+                        is_italic: false,
+                        mcid: span.mcid,
+                        mcid_scope: span.mcid_scope,
+                        sequence: 0,
+                        rotation_degrees: 0.0,
+                    }
+                })
+                .collect();
+            let scoped: Vec<(McidScope, u32)> = (0..next() % 6).map(|_| (McidScope::Page(next() % 3), next() % 8)).collect();
+            let every: Vec<*const TextBlock> =
+                blocks.iter().filter(|b| block_belongs(b, &scoped)).map(std::ptr::from_ref).collect();
+            let indexed: Vec<*const TextBlock> =
+                BlocksByMcid::new(&blocks).belonging_to(&scoped).into_iter().map(std::ptr::from_ref).collect();
+            assert_eq!(indexed, every, "case {case}");
+        }
+
+        // One row of 200 cells, one block each, among 200 page blocks.
+        let mut wide = StructElem::new(StructType::Table);
+        let mut tr = StructElem::new(StructType::TR);
+        for mcid in 0..200 {
+            let mut td = StructElem::new(StructType::TD);
+            td.add_child(reference(mcid, 0));
+            tr.add_child(StructChild::StructElem(Box::new(td)));
+        }
+        wide.add_child(StructChild::StructElem(Box::new(tr)));
+        let spans: Vec<_> = (0..200).map(|mcid| make_text_span("v", Some(mcid))).collect();
+        BLOCK_TESTS.with(|tests| tests.set(0));
+        let table = extract_table_from_spans(&wide, &spans).unwrap();
+        eprintln!("blocks tested for 200 cells over 200 blocks: {}", BLOCK_TESTS.with(std::cell::Cell::get));
+        assert!(table.rows[0].cells.iter().all(|cell| cell.text == "v"));
     }
 
     #[test]

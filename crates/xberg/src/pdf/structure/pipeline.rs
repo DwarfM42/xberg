@@ -5671,25 +5671,21 @@ fn filter_segments_by_table_bboxes(segments: Vec<SegmentData>, tables: &[TableCo
     if tables.is_empty() {
         return segments;
     }
+    // Which rows hold each long segment is read once per table, not per segment and table; a
+    // segment is dropped when some table covers it and carries it, as before. ~keep
+    let row_hits = RowHits::new(&segments, tables);
     segments
         .into_iter()
-        .filter(|seg| !segment_is_carried(seg, tables))
+        .filter(|seg| {
+            !tables.iter().enumerate().any(|(holder, table)| {
+                covers_and_carries_with(seg, table, |normalized| row_hits.holds(holder, normalized, table))
+            })
+        })
         .collect()
 }
 
-/// Whether some table both covers a segment and carries its text. See [`filter_segments_by_table_bboxes`].
-fn segment_is_carried<'t>(seg: &SegmentData, tables: impl IntoIterator<Item = &'t TableCoverage>) -> bool {
-    tables.into_iter().any(|table| covers_and_carries(seg, table))
-}
-
-/// Whether a table covers at least half of a segment and carries its text.
-fn covers_and_carries(seg: &SegmentData, table: &TableCoverage) -> bool {
-    covers_and_carries_with(seg, table, |normalized| {
-        table.rows.iter().any(|row| row.contains(normalized))
-    })
-}
-
-/// [`covers_and_carries`], with `row_holds` answering [`TableCoverage::carries_with`].
+/// Whether a table covers at least half of a segment and carries its text, with `row_holds`
+/// answering [`TableCoverage::carries_with`].
 fn covers_and_carries_with(seg: &SegmentData, table: &TableCoverage, row_holds: impl FnOnce(&str) -> bool) -> bool {
     let seg_area = seg.width * seg.height;
     let seg_text = seg.text.trim();
@@ -5717,6 +5713,10 @@ fn covers_and_carries_with(seg: &SegmentData, table: &TableCoverage, row_holds: 
 thread_local! {
     /// How many times a table's grid was read for a segment, to bound the page split's work.
     static CARRY_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many table rows were read in search of a segment's text, to bound the filter's work.
+    static ROW_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many paragraphs were moved to close up removed ones, to bound the dedup's work.
+    static PARAGRAPH_MOVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The carrier of each page segment, as a position in `holders`. A run of neighbouring segments goes to
@@ -5735,7 +5735,7 @@ fn occurrence_carriers(segments: &[SegmentData], holders: &[(&TableCoverage, &Wo
         .map(|segment| word_sequence([segment.text.as_str()]))
         .collect();
     let seam_holders = seam_holders(&words, holders);
-    let row_hits = RowHits::new(segments, holders);
+    let row_hits = RowHits::new(segments, holders.iter().map(|(table, _)| *table));
     let mut stamp = vec![usize::MAX; holders.len()];
     let mut value = vec![false; holders.len()];
     for (index, segment) in segments.iter().enumerate() {
@@ -5785,7 +5785,7 @@ struct RowHits {
 }
 
 impl RowHits {
-    fn new(segments: &[SegmentData], holders: &[(&TableCoverage, &WordCounts)]) -> Self {
+    fn new<'t>(segments: &[SegmentData], tables: impl IntoIterator<Item = &'t TableCoverage>) -> Self {
         let mut ids: ahash::AHashMap<String, usize> = ahash::AHashMap::new();
         let mut patterns: Vec<String> = Vec::new();
         for segment in segments {
@@ -5807,13 +5807,17 @@ impl RowHits {
                 found: false,
             };
         };
-        let held = holders
-            .iter()
-            .map(|(table, _)| {
+        let held = tables
+            .into_iter()
+            .map(|table| {
                 table
                     .rows
                     .iter()
-                    .flat_map(|row| automaton.find_overlapping_iter(row.as_str()))
+                    .flat_map(|row| {
+                        #[cfg(test)]
+                        ROW_READS.with(|reads| reads.set(reads.get() + 1));
+                        automaton.find_overlapping_iter(row.as_str())
+                    })
                     .map(|found| found.pattern().as_usize())
                     .collect()
             })
@@ -5823,7 +5827,11 @@ impl RowHits {
 
     fn holds(&self, holder: usize, normalized: &str, table: &TableCoverage) -> bool {
         if !self.found {
-            return table.rows.iter().any(|row| row.contains(normalized));
+            return table.rows.iter().any(|row| {
+                #[cfg(test)]
+                ROW_READS.with(|reads| reads.set(reads.get() + 1));
+                row.contains(normalized)
+            });
         }
         self.ids
             .get(normalized)
@@ -7808,23 +7816,27 @@ fn deduplicate_paragraphs(
             continue;
         }
 
-        let mut i = 0;
-        while i + 1 < page.len() {
-            let a_text = paragraph_text_whitespace_collapsed(&page[i]);
-            let b_text = paragraph_text_whitespace_collapsed(&page[i + 1]);
-            if is_dedup_candidate(&page[i])
-                && is_dedup_candidate(&page[i + 1])
-                && page[i].layout_region_path == page[i + 1].layout_region_path
+        // Each paragraph is compared with the last one kept, as removing it in place and comparing
+        // the next one with the same survivor did; the removals are then made in one pass. ~keep
+        let mut keep = vec![true; page.len()];
+        let mut kept = 0;
+        for next in 1..page.len() {
+            let a_text = paragraph_text_whitespace_collapsed(&page[kept]);
+            let b_text = paragraph_text_whitespace_collapsed(&page[next]);
+            if is_dedup_candidate(&page[kept])
+                && is_dedup_candidate(&page[next])
+                && page[kept].layout_region_path == page[next].layout_region_path
                 && a_text.len() >= 5
                 && a_text == b_text
-                && rendering_artifact_bbox(&page[i])
-                    .is_some_and(|bbox| Some(bbox) == rendering_artifact_bbox(&page[i + 1]))
+                && rendering_artifact_bbox(&page[kept])
+                    .is_some_and(|bbox| Some(bbox) == rendering_artifact_bbox(&page[next]))
             {
-                page.remove(i + 1);
+                keep[next] = false;
             } else {
-                i += 1;
+                kept = next;
             }
         }
+        retain_marked(page, &keep);
 
         let Some(page_tables) = table_coverage_by_page
             .get(&page_index)
@@ -7834,7 +7846,7 @@ fn deduplicate_paragraphs(
         };
 
         let mut seen = ahash::AHashSet::new();
-        let mut to_remove = Vec::new();
+        let mut keep = vec![true; page.len()];
         for (idx, para) in page.iter().enumerate() {
             if !is_dedup_candidate(para) {
                 continue;
@@ -7848,14 +7860,22 @@ fn deduplicate_paragraphs(
                 continue;
             }
             if !seen.insert((para.layout_region_path, text)) {
-                to_remove.push(idx);
+                keep[idx] = false;
             }
         }
-
-        for &idx in to_remove.iter().rev() {
-            page.remove(idx);
-        }
+        retain_marked(page, &keep);
     }
+}
+
+/// Keep the paragraphs `keep` marks, in order, moving each survivor once.
+fn retain_marked(page: &mut Vec<PdfParagraph>, keep: &[bool]) {
+    if keep.iter().all(|&kept| kept) {
+        return;
+    }
+    #[cfg(test)]
+    PARAGRAPH_MOVES.with(|moves| moves.set(moves.get() + page.len()));
+    let mut marks = keep.iter();
+    page.retain(|_| marks.next().copied().unwrap_or(true));
 }
 
 const DEFAULT_OUTLINE_HEADING_OFFSET: i64 = 2;

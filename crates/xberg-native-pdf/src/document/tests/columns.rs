@@ -104,6 +104,25 @@ fn topo_two_column_prose_reads_column_major() {
     assert!(last_left < first_right, "columns interleaved: {texts:?}");
 }
 
+/// The column order's edges are held against the document's holding allowance: within it the
+/// order is the one read without any allowance, span for span; an allowance too small for the
+/// edges is overrun as the document's holding limit, and no order is made from a partial graph.
+#[test]
+fn topo_column_order_holds_its_edges_against_the_allowance() {
+    let spans = two_dense_columns(true, true);
+    let texts = |out: &[crate::layout::TextSpan]| out.iter().map(|s| s.text.clone()).collect::<Vec<_>>();
+    let unbudgeted = texts(&PdfDocument::topological_block_order(&spans).expect("two columns reorder"));
+
+    let (within, overrun) = xberg_document_budget::with_budget(None, Some(1 << 20), || {
+        PdfDocument::topological_block_order(&spans).map(|out| texts(&out))
+    });
+    assert_eq!((within, overrun), (Some(unbudgeted), None));
+
+    let (starved, overrun) =
+        xberg_document_budget::with_budget(None, Some(0), || PdfDocument::topological_block_order(&spans).is_some());
+    assert_eq!((starved, overrun), (false, Some(xberg_document_budget::Overrun::Holding)));
+}
+
 #[test]
 fn topo_tight_leading_two_columns_stay_separate() {
     // Two dense columns whose gutter (18 pt) is NARROWER than med_h (font

@@ -526,6 +526,55 @@ fn prose_source_row_reset(first: &TextSpan, previous: &TextSpan, current: &TextS
     false
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many gap positions the densest-cluster search read, to bound its work.
+    static GAP_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The largest cluster of within-line gap positions within 10 pt of one of them, as its size and
+/// mean, among `sorted_gaps` in ascending order: the first pivot whose window holds the most.
+fn densest_gap_cluster(sorted_gaps: &[f32]) -> (usize, f32) {
+    const CLUSTER_RADIUS_PT: f32 = 10.0;
+    // The positions are ascending with NaN last (`safe_float_cmp`), so a pivot's window is one run
+    // of the non-NaN ones, and as the pivot rises both of the window's ends only move right (a
+    // rounded subtraction or addition never decreases when its operand rises). Walk the ends
+    // forward instead of reading every position per pivot, and sum a window, over the same
+    // positions in the same order from the same zero, only when it beats the best so far — the
+    // only time a sum was used. A NaN pivot's window is empty, as it was. ~keep
+    let numbers = sorted_gaps.iter().take_while(|g| !g.is_nan()).count();
+    let mut best_size = 0usize;
+    let mut best_center = 0.0_f32;
+    let (mut start, mut end) = (0usize, 0usize);
+    for &pivot in &sorted_gaps[..numbers] {
+        let lo = pivot - CLUSTER_RADIUS_PT;
+        let hi = pivot + CLUSTER_RADIUS_PT;
+        while start < numbers && !(sorted_gaps[start] >= lo) {
+            #[cfg(test)]
+            GAP_READS.with(|reads| reads.set(reads.get() + 1));
+            start += 1;
+        }
+        end = end.max(start);
+        while end < numbers && sorted_gaps[end] <= hi {
+            #[cfg(test)]
+            GAP_READS.with(|reads| reads.set(reads.get() + 1));
+            end += 1;
+        }
+        let count = end - start;
+        if count > best_size {
+            let mut sum = 0.0_f32;
+            for &g in &sorted_gaps[start..end] {
+                #[cfg(test)]
+                GAP_READS.with(|reads| reads.set(reads.get() + 1));
+                sum += g;
+            }
+            best_size = count;
+            best_center = sum / count as f32;
+        }
+    }
+    (best_size, best_center)
+}
+
 impl Default for XYCutStrategy {
     fn default() -> Self {
         Self {
@@ -1336,27 +1385,9 @@ impl XYCutStrategy {
             return false;
         }
 
-        const CLUSTER_RADIUS_PT: f32 = 10.0;
         let mut sorted_gaps = gap_positions.clone();
         sorted_gaps.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
-        let mut best_size = 0usize;
-        let mut best_center = 0.0_f32;
-        for &pivot in &sorted_gaps {
-            let lo = pivot - CLUSTER_RADIUS_PT;
-            let hi = pivot + CLUSTER_RADIUS_PT;
-            let mut count = 0usize;
-            let mut sum = 0.0_f32;
-            for &g in &sorted_gaps {
-                if g >= lo && g <= hi {
-                    count += 1;
-                    sum += g;
-                }
-            }
-            if count > best_size {
-                best_size = count;
-                best_center = sum / count as f32;
-            }
-        }
+        let (best_size, best_center) = densest_gap_cluster(&sorted_gaps);
         if best_size == 0 {
             return false;
         }
@@ -2791,6 +2822,67 @@ impl ReadingOrderStrategy for XYCutStrategy {
 mod tests {
     use super::*;
     use crate::geometry::Rect;
+
+    /// The densest gap cluster is the first pivot whose ±10 pt window holds the most positions,
+    /// its mean summed over the window in ascending order — fixed bit for bit against that every-
+    /// pivot scan, on positions spaced around the window edges, with infinities and NaN; and the
+    /// positions read grow with the gaps, not with their square.
+    #[test]
+    fn densest_gap_cluster_is_the_first_fullest_window_in_order() {
+        let every_pivot = |sorted: &[f32]| -> (usize, u32) {
+            let (mut best_size, mut best_center) = (0usize, 0.0_f32);
+            for &pivot in sorted {
+                let (lo, hi) = (pivot - 10.0, pivot + 10.0);
+                let mut count = 0usize;
+                let mut sum = 0.0_f32;
+                for &g in sorted {
+                    if g >= lo && g <= hi {
+                        count += 1;
+                        sum += g;
+                    }
+                }
+                if count > best_size {
+                    best_size = count;
+                    best_center = sum / count as f32;
+                }
+            }
+            (best_size, best_center.to_bits())
+        };
+        let found = |sorted: &[f32]| {
+            let (size, center) = densest_gap_cluster(sorted);
+            (size, center.to_bits())
+        };
+
+        assert_eq!(found(&[]), (0, 0.0_f32.to_bits()));
+        assert_eq!(found(&[100.0, 105.5, 110.0, 120.0, 300.1, 300.2]), (4, 108.875_f32.to_bits()));
+
+        let mut state = 11_u64;
+        let mut next = || {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32
+        };
+        for case in 0..300 {
+            let n = (next() % 120) as usize;
+            let mut gaps: Vec<f32> = (0..n)
+                .map(|_| match next() % 9 {
+                    0 => 200.0 + (next() % 3) as f32 * 10.0,
+                    1 => 1.0e5 + (next() % 50) as f32 * 0.37,
+                    2 => f32::INFINITY,
+                    3 if next() % 4 == 0 => f32::NAN,
+                    4 => -0.0,
+                    _ => (next() % 4000) as f32 * 0.125,
+                })
+                .collect();
+            gaps.sort_by(|a, b| crate::utils::safe_float_cmp(*a, *b));
+            assert_eq!(found(&gaps), every_pivot(&gaps), "case {case}: {gaps:?}");
+        }
+
+        let gaps: Vec<f32> = (0..1000).map(|i| 250.0 + (i % 7) as f32 * 0.5).collect();
+        GAP_READS.with(|reads| reads.set(0));
+        let (size, _) = densest_gap_cluster(&gaps);
+        eprintln!("gap positions read for 1000 gaps: {}", GAP_READS.with(std::cell::Cell::get));
+        assert_eq!(size, 1000);
+    }
 
     fn make_span(x: f32, y: f32, width: f32, height: f32) -> TextSpan {
         make_span_text(x, y, width, height, "test", 12.0)

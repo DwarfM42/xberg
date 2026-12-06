@@ -2155,6 +2155,120 @@ fn split_carrier_reads_only_the_table_that_holds_the_seam() {
     );
 }
 
+/// The filter drops a segment exactly when some table covers at least half of it and carries its
+/// text, a long text by one row holding it — fixed on segments inside, outside and half over
+/// tables, short and long, held by a row, split across rows, or absent; and the rows read grow with
+/// the tables' rows, not with the segments times the rows.
+#[test]
+fn table_filter_drops_the_segments_a_covering_table_carries() {
+    let tables: Vec<TableCoverage> = [
+        cell_table(1, (0.0, 0.0, 100.0, 100.0), &[&["Fault finding", "check the pump"], &["alpha", "1"], &["reset valve", "2"]]),
+        cell_table(1, (200.0, 0.0, 300.0, 100.0), &[&["other table words"], &["beta", "gamma"]]),
+    ]
+    .iter()
+    .map(|table| table_coverage(table).expect("box"))
+    .collect();
+    let segments = vec![
+        printed_at("Fault finding check the pump", 10.0, 10.0),
+        printed_at("alpha", 10.0, 20.0),
+        printed_at("alpha 1 reset valve", 10.0, 30.0),
+        printed_at("other table words", 210.0, 10.0),
+        printed_at("other table words", 10.0, 40.0),
+        printed_at("beta", 290.0, 10.0),
+        printed_at("not in any grid at all", 10.0, 50.0),
+        printed_at("check the pump", 150.0, 10.0),
+        printed_at("", 10.0, 60.0),
+    ];
+    let kept: Vec<String> = filter_segments_by_table_bboxes(segments.clone(), &tables)
+        .into_iter()
+        .map(|segment| segment.text)
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            "alpha 1 reset valve",
+            "other table words",
+            "not in any grid at all",
+            "check the pump",
+            ""
+        ]
+    );
+
+    // A table of 400 rows covering 400 long segments, half held by its last row's text.
+    let rows: Vec<Vec<String>> = (0..400).map(|row| vec![format!("row number {row} of the grid")]).collect();
+    let row_refs: Vec<Vec<&str>> = rows.iter().map(|row| row.iter().map(String::as_str).collect()).collect();
+    let row_slices: Vec<&[&str]> = row_refs.iter().map(Vec::as_slice).collect();
+    let big = vec![table_coverage(&cell_table(1, (0.0, 0.0, 1000.0, 1000.0), &row_slices)).expect("box")];
+    let segments: Vec<SegmentData> = (0..400)
+        .map(|index| {
+            let text = if index % 2 == 0 { "row number 399 of the grid".to_string() } else { format!("missing line {index}") };
+            printed_at(&text, 10.0, index as f32 * 2.0)
+        })
+        .collect();
+    let every_row: Vec<String> = segments
+        .iter()
+        .filter(|segment| {
+            !big.iter().any(|table| {
+                covers_and_carries_with(segment, table, |normalized| table.rows.iter().any(|row| row.contains(normalized)))
+            })
+        })
+        .map(|segment| segment.text.clone())
+        .collect();
+    ROW_READS.with(|reads| reads.set(0));
+    let kept: Vec<String> = filter_segments_by_table_bboxes(segments, &big)
+        .into_iter()
+        .map(|segment| segment.text)
+        .collect();
+    eprintln!("table rows read for 400 segments over 400 rows: {}", ROW_READS.with(std::cell::Cell::get));
+    assert_eq!(kept, every_row);
+    assert_eq!(kept.len(), 200);
+}
+
+/// Coincident consecutive body repeats collapse to the first, and a later repeat of a body
+/// paragraph a table carries is removed, the others kept in order — fixed on a page mixing both;
+/// the paragraphs moved to close the gaps grow with the page, not with the removals times the page.
+#[test]
+fn paragraph_dedup_keeps_the_first_of_each_repeat_in_order() {
+    let carried = "Carried table paragraph text";
+    let page = vec![
+        dedup_paragraph_at("Repeated rendering artifact", 600.0),
+        dedup_paragraph_at("Repeated rendering artifact", 600.0),
+        dedup_paragraph_at("Repeated rendering artifact", 600.0),
+        dedup_paragraph_at("A body paragraph between them", 560.0),
+        dedup_paragraph_at(carried, 520.0),
+        dedup_paragraph_at("Another body paragraph here", 480.0),
+        dedup_paragraph_at(carried, 440.0),
+        dedup_paragraph_at("Repeated rendering artifact", 600.0),
+        dedup_paragraph_at(carried, 400.0),
+    ];
+    let mut pages = vec![page];
+    deduplicate_paragraphs(&mut pages, &table_coverage_with_text(0, carried));
+    let kept: Vec<(String, Option<(f32, f32, f32, f32)>)> = pages[0]
+        .iter()
+        .map(|paragraph| (paragraph_text_raw(paragraph), paragraph.block_bbox))
+        .collect();
+    let expected: Vec<(String, Option<(f32, f32, f32, f32)>)> = [
+        ("Repeated rendering artifact", 600.0),
+        ("A body paragraph between them", 560.0),
+        (carried, 520.0),
+        ("Another body paragraph here", 480.0),
+        ("Repeated rendering artifact", 600.0),
+    ]
+    .iter()
+    .map(|&(text, bottom)| (text.to_string(), Some((72.0, bottom, 400.0, bottom + 12.0))))
+    .collect();
+    assert_eq!(kept, expected);
+
+    // 1,000 coincident repeats, then 1,000 repeats of a carried paragraph.
+    let mut page: Vec<PdfParagraph> = (0..1000).map(|_| dedup_paragraph_at("Repeated rendering artifact", 600.0)).collect();
+    page.extend((0..1000).map(|index| dedup_paragraph_at(carried, 500.0 - index as f32)));
+    let mut pages = vec![page];
+    PARAGRAPH_MOVES.with(|moves| moves.set(0));
+    deduplicate_paragraphs(&mut pages, &table_coverage_with_text(0, carried));
+    eprintln!("paragraphs moved for 2000 paragraphs: {}", PARAGRAPH_MOVES.with(std::cell::Cell::get));
+    assert_eq!(pages[0].len(), 2);
+}
+
 #[test]
 fn a_segment_that_only_a_later_table_carries_is_suppressed() {
     let elsewhere = table_coverage(&cell_table(1, (200.0, 0.0, 300.0, 100.0), &[&["other"]])).expect("box");

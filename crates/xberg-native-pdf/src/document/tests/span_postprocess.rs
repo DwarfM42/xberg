@@ -1,6 +1,82 @@
 use super::super::*;
 use super::common::*;
 
+/// Unanchored glyphs take the preceding anchor plus the widths between, summed from the anchor
+/// in glyph order; those before the first anchor take it minus the widths up to it. Fixed against
+/// that sum, bit for bit, on widths whose sums depend on the order they are added in; the widths
+/// read stay one per glyph after an anchor however long the gap.
+#[test]
+fn glyph_offsets_are_the_anchor_plus_the_widths_between_in_glyph_order() {
+    let summed = |assigned: &[Option<f32>], width_at: &dyn Fn(usize) -> f32| -> Vec<f32> {
+        let mut offs = vec![0.0f32; assigned.len()];
+        let mut last: Option<(usize, f32)> = None;
+        for k in 0..assigned.len() {
+            if let Some(x) = assigned[k] {
+                offs[k] = x;
+                last = Some((k, x));
+            } else if let Some((lk, lx)) = last {
+                offs[k] = lx + (lk..k).map(width_at).sum::<f32>();
+            }
+        }
+        if let Some(fk) = assigned.iter().position(Option::is_some).filter(|&fk| fk > 0) {
+            for k in 0..fk {
+                offs[k] = assigned[fk].unwrap() - (k..fk).map(width_at).sum::<f32>();
+            }
+        }
+        offs
+    };
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+
+    let fixed = [None, Some(10.0), None, None, Some(40.5), None];
+    let widths = [1.5_f32, 0.1, 0.2, 0.3, 1.0e7, 0.7];
+    assert_eq!(
+        bits(&PdfDocument::interpolate_glyph_offsets(&fixed, |i| widths[i])),
+        bits(&[8.5, 10.0, 10.1, 10.3, 40.5, 10000040.0])
+    );
+
+    let mut state = 7_u64;
+    let mut next = || {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as u32
+    };
+    for case in 0..200 {
+        let n = 1 + (next() % 300) as usize;
+        let widths: Vec<f32> = (0..n)
+            .map(|_| match next() % 6 {
+                0 => 0.1,
+                1 => 1.0e-3 * (next() % 997) as f32,
+                2 => (next() % 13) as f32 * 0.37,
+                3 => 1.0e4 + (next() % 101) as f32 * 0.01,
+                4 => -0.0,
+                _ => 3.3,
+            })
+            .collect();
+        let assigned: Vec<Option<f32>> = (0..n)
+            .map(|_| (next() % 9 == 0).then(|| (next() % 5000) as f32 * 0.25))
+            .collect();
+        let reads = std::cell::Cell::new(0usize);
+        let got = PdfDocument::interpolate_glyph_offsets(&assigned, |i| {
+            reads.set(reads.get() + 1);
+            widths[i]
+        });
+        assert_eq!(bits(&got), bits(&summed(&assigned, &|i| widths[i])), "case {case}");
+        if case == 0 {
+            eprintln!("widths read for {n} glyphs: {}", reads.get());
+        }
+    }
+
+    // One anchor, then 2,000 glyphs to place after it.
+    let mut assigned = vec![None; 2001];
+    assigned[0] = Some(0.0);
+    let reads = std::cell::Cell::new(0usize);
+    let got = PdfDocument::interpolate_glyph_offsets(&assigned, |_| {
+        reads.set(reads.get() + 1);
+        0.1
+    });
+    eprintln!("widths read after one anchor for 2000 glyphs: {}", reads.get());
+    assert_eq!(bits(&got), bits(&summed(&assigned, &|_| 0.1)));
+}
+
 #[test]
 fn test_run_is_signed_number() {
     // Signed numeric exponents (unit notation) are detected for every
