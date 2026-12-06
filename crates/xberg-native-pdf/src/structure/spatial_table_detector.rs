@@ -2635,6 +2635,24 @@ fn projectable_v_edges(h_edges: &[Edge], v_edges: &[Edge]) -> Vec<Edge> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many cell pairs the grouping tested for a shared edge, to bound its work.
+    static ADJACENCY_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether two cells share an edge within SNAP_TOL (symmetric in its two cells).
+fn cells_share_edge(ci: &IntersectionCell, cj: &IntersectionCell) -> bool {
+    // Horizontal adjacency (share a vertical edge) ~keep
+    (((ci.x2 - cj.x1).abs() <= SNAP_TOL || (ci.x1 - cj.x2).abs() <= SNAP_TOL)
+        && (ci.y1 - cj.y1).abs() <= SNAP_TOL
+        && (ci.y2 - cj.y2).abs() <= SNAP_TOL)
+        || // Vertical adjacency (share a horizontal edge) ~keep
+        (((ci.y2 - cj.y1).abs() <= SNAP_TOL || (ci.y1 - cj.y2).abs() <= SNAP_TOL)
+            && (ci.x1 - cj.x1).abs() <= SNAP_TOL
+            && (ci.x2 - cj.x2).abs() <= SNAP_TOL)
+}
+
 /// Group cells that share edges into tables using union-find.
 fn group_cells_into_tables(cells: &[IntersectionCell]) -> Vec<Vec<usize>> {
     if cells.is_empty() {
@@ -2643,37 +2661,44 @@ fn group_cells_into_tables(cells: &[IntersectionCell]) -> Vec<Vec<usize>> {
     let n = cells.len();
     let mut uf = UnionFind::new(n);
 
-    // Sweep-line prune for the O(n²) edge-adjacency scan (the hot loop on dense
-    // ruled pages — CFR regulatory megafiles). BOTH adjacency tests below
-    // require the cells' y-extents to touch within SNAP_TOL: horizontal
-    // adjacency needs y1≈y1 (so cj.y1 ≤ ci.y2 + SNAP_TOL), and vertical
-    // adjacency needs cj.y1 ≈ ci.y2 (also ≤ ci.y2 + SNAP_TOL). Iterating cells
-    // in ascending-y1 order lets us `break` the inner loop once a candidate's
-    // y1 clears ci.y2 + SNAP_TOL — every later candidate has an even larger y1
-    // and cannot share an edge. We `union` by ORIGINAL index, and union is
-    // order-independent, so the resulting partition is byte-identical to the
-    // full O(n²) scan; only provably-non-adjacent pairs are skipped. ~keep
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| crate::utils::safe_float_cmp(cells[a].y1, cells[b].y1));
-    for a in 0..n {
-        let i = order[a];
-        let ci = &cells[i];
-        let y_limit = ci.y2 + SNAP_TOL;
-        for &j in order.iter().skip(a + 1) {
-            let cj = &cells[j];
-            if cj.y1 > y_limit {
-                break;
-            }
-            let shares_edge = // Horizontal adjacency (share a vertical edge) ~keep
-                (((ci.x2 - cj.x1).abs() <= SNAP_TOL || (ci.x1 - cj.x2).abs() <= SNAP_TOL)
-                    && (ci.y1 - cj.y1).abs() <= SNAP_TOL
-                    && (ci.y2 - cj.y2).abs() <= SNAP_TOL)
-                || // Vertical adjacency (share a horizontal edge) ~keep
-                (((ci.y2 - cj.y1).abs() <= SNAP_TOL || (ci.y1 - cj.y2).abs() <= SNAP_TOL)
-                    && (ci.x1 - cj.x1).abs() <= SNAP_TOL
-                    && (ci.x2 - cj.x2).abs() <= SNAP_TOL);
-            if shares_edge {
-                uf.union(i, j);
+    // Every shared edge pairs one cell's corner (y1, x2) or (y2, x1) with another cell's (y1, x1)
+    // within SNAP_TOL on both axes: horizontal adjacency is one cell's x2 against the other's x1 at
+    // equal y1 (either cell may be the left one), vertical adjacency one cell's y2 against the
+    // other's y1 at equal x1. So index the cells by their (y1, x1) bucket of SNAP_TOL and look only
+    // in the buckets around each cell's two corners; every pair found is still tested in full. Two
+    // finite values within SNAP_TOL fall at most two buckets apart (the bucket is computed in f64,
+    // and values too large for that bound are equal), so no adjacent pair is missed. A cell whose
+    // y1 or x1 is not finite can only be the searching side. We `union` by ORIGINAL index, and
+    // union is order-independent, so the partition is the one of every pair, from work that grows
+    // with the cells rather than with a row times the page. ~keep
+    let bucket = |v: f32| v.is_finite().then(|| (f64::from(v) / f64::from(SNAP_TOL)).floor() as i64);
+    let mut by_corner: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    for (i, cell) in cells.iter().enumerate() {
+        if let (Some(y), Some(x)) = (bucket(cell.y1), bucket(cell.x1)) {
+            by_corner.entry((y, x)).or_default().push(i);
+        }
+    }
+    for (i, ci) in cells.iter().enumerate() {
+        for (corner_y, corner_x) in [(ci.y1, ci.x2), (ci.y2, ci.x1)] {
+            let (Some(y), Some(x)) = (bucket(corner_y), bucket(corner_x)) else {
+                continue;
+            };
+            for dy in -2..=2_i64 {
+                for dx in -2..=2_i64 {
+                    let Some(near) = by_corner.get(&(y.saturating_add(dy), x.saturating_add(dx))) else {
+                        continue;
+                    };
+                    for &j in near {
+                        if j == i {
+                            continue;
+                        }
+                        #[cfg(test)]
+                        ADJACENCY_TESTS.with(|tests| tests.set(tests.get() + 1));
+                        if cells_share_edge(ci, &cells[j]) {
+                            uf.union(i, j);
+                        }
+                    }
+                }
             }
         }
     }
@@ -7610,6 +7635,111 @@ mod tests {
         ];
         let groups = group_cells_into_tables(&cells);
         assert_eq!(groups.len(), 2, "Distant cells should be in separate groups");
+    }
+
+    /// The cells as tables: the connected components of "shares an edge" over every pair, each
+    /// ascending, in the order of their first cell — what the grouping must return, by definition.
+    fn cell_components_by_every_pair(cells: &[IntersectionCell]) -> Vec<Vec<usize>> {
+        let shares_edge = |ci: &IntersectionCell, cj: &IntersectionCell| {
+            (((ci.x2 - cj.x1).abs() <= SNAP_TOL || (ci.x1 - cj.x2).abs() <= SNAP_TOL)
+                && (ci.y1 - cj.y1).abs() <= SNAP_TOL
+                && (ci.y2 - cj.y2).abs() <= SNAP_TOL)
+                || (((ci.y2 - cj.y1).abs() <= SNAP_TOL || (ci.y1 - cj.y2).abs() <= SNAP_TOL)
+                    && (ci.x1 - cj.x1).abs() <= SNAP_TOL
+                    && (ci.x2 - cj.x2).abs() <= SNAP_TOL)
+        };
+        let mut component: Vec<usize> = (0..cells.len()).collect();
+        for i in 0..cells.len() {
+            for j in 0..cells.len() {
+                if shares_edge(&cells[i], &cells[j]) && component[i] != component[j] {
+                    let (from, to) = (component[i].max(component[j]), component[i].min(component[j]));
+                    component.iter_mut().filter(|c| **c == from).for_each(|c| *c = to);
+                }
+            }
+        }
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for i in 0..cells.len() {
+            match groups.iter_mut().find(|g| component[g[0]] == component[i]) {
+                Some(group) => group.push(i),
+                None => groups.push(vec![i]),
+            }
+        }
+        groups
+    }
+
+    /// Ruled grids with offsets around the snap tolerance, duplicates, slivers, far and
+    /// non-finite coordinates, from a fixed seed.
+    fn cells_from_seed(seed: u64, rows: usize, columns: usize) -> Vec<IntersectionCell> {
+        let mut state = seed;
+        let mut next = || {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize
+        };
+        let offsets = [0.0, 1.5, 2.999, 3.0, 3.001, -3.0, 6.0, 0.25];
+        let mut cells = Vec::new();
+        for (origin_x, origin_y) in [(10.0_f32, 20.0_f32), (400.0, 20.0), (1.0e6, -7.5e5)] {
+            for row in 0..rows {
+                for column in 0..columns {
+                    let jitter = |k: usize| offsets[k % offsets.len()];
+                    let x1 = origin_x + column as f32 * 40.0 + if next() % 5 == 0 { jitter(next()) } else { 0.0 };
+                    let y1 = origin_y + row as f32 * 15.0 + if next() % 5 == 0 { jitter(next()) } else { 0.0 };
+                    let x2 = origin_x + (column + 1) as f32 * 40.0 + if next() % 7 == 0 { jitter(next()) } else { 0.0 };
+                    let y2 = origin_y + (row + 1) as f32 * 15.0 + if next() % 7 == 0 { jitter(next()) } else { 0.0 };
+                    cells.push(IntersectionCell { x1, y1, x2, y2 });
+                    if next() % 11 == 0 {
+                        cells.push(IntersectionCell { x1, y1, x2, y2 });
+                    }
+                    if next() % 13 == 0 {
+                        cells.push(IntersectionCell { x1, y1, x2: x1 + 2.0, y2: y1 + 1.0 });
+                    }
+                }
+            }
+        }
+        for special in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            cells.push(IntersectionCell { x1: special, y1: 20.0, x2: 50.0, y2: 35.0 });
+            cells.push(IntersectionCell { x1: 10.0, y1: 20.0, x2: 50.0, y2: special });
+        }
+        // Shuffle so the input order is not the reading order.
+        for i in (1..cells.len()).rev() {
+            cells.swap(i, next() % (i + 1));
+        }
+        cells
+    }
+
+    /// The grouping returns the components of every shared edge, whatever pairs it skips, and
+    /// tests a number of pairs that grows with the cells, not with a row times the page.
+    #[test]
+    fn cell_grouping_is_the_components_of_every_shared_edge() {
+        let fixed = vec![
+            IntersectionCell { x1: 0.0, y1: 0.0, x2: 10.0, y2: 5.0 },
+            IntersectionCell { x1: 13.0, y1: 3.0, x2: 20.0, y2: 8.0 },
+            IntersectionCell { x1: 0.0, y1: 8.0, x2: 10.0, y2: 15.0 },
+            IntersectionCell { x1: 50.0, y1: 0.0, x2: 60.0, y2: 5.0 },
+            IntersectionCell { x1: 13.001, y1: 8.0, x2: 20.0, y2: 15.0 },
+            IntersectionCell { x1: f32::NAN, y1: 0.0, x2: 10.0, y2: 5.0 },
+            IntersectionCell { x1: 60.0, y1: 3.0, x2: 70.0, y2: 8.0 },
+        ];
+        // Cell 5's NaN left edge does not stop its right edge meeting cell 1. ~keep
+        assert_eq!(group_cells_into_tables(&fixed), vec![vec![0, 1, 2, 4, 5], vec![3, 6]]);
+
+        for (seed, rows, columns) in [(1, 3, 4), (2, 6, 9), (3, 12, 5), (4, 1, 30), (5, 25, 2)] {
+            let cells = cells_from_seed(seed, rows, columns);
+            assert_eq!(group_cells_into_tables(&cells), cell_components_by_every_pair(&cells), "seed {seed}");
+        }
+
+        // A ruled page of 60 rows by 60 columns: the pairs tested stay a small multiple of the cells.
+        let mut dense = Vec::new();
+        for row in 0..60 {
+            for column in 0..60 {
+                let (x, y) = (column as f32 * 12.0, row as f32 * 9.0);
+                dense.push(IntersectionCell { x1: x, y1: y, x2: x + 12.0, y2: y + 9.0 });
+            }
+        }
+        ADJACENCY_TESTS.with(|tests| tests.set(0));
+        let groups = group_cells_into_tables(&dense);
+        let tested = ADJACENCY_TESTS.with(std::cell::Cell::get);
+        eprintln!("cell pairs tested for {} cells: {tested}", dense.len());
+        assert_eq!(groups, vec![(0..dense.len()).collect::<Vec<_>>()]);
     }
 
     /// xberg-io/xberg#1601: two disjoint bordered tables that happen to share
