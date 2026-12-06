@@ -1904,6 +1904,8 @@ mod fonts;
 mod images;
 mod key_value_rows;
 mod objects;
+#[cfg(test)]
+pub(crate) use objects::PAGE_TREE_WALKS;
 mod open;
 mod pages;
 mod paths;

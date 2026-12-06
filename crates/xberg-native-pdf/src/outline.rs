@@ -4,7 +4,7 @@
 //! which allow users to navigate a PDF document.
 
 use crate::document::PdfDocument;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::object::Object;
 
 /// A single outline item (bookmark) in the document hierarchy.
@@ -77,11 +77,12 @@ impl PdfDocument {
             None => return Ok(None),
         };
 
+        let pages = PagePositions::new(self);
         let mut items = Vec::new();
         let mut current_ref = Some(first_ref);
 
         while let Some(item_ref) = current_ref {
-            if let Ok(item) = self.parse_outline_item(item_ref) {
+            if let Ok(item) = self.parse_outline_item(item_ref, &pages) {
                 items.push(item);
             }
 
@@ -99,7 +100,7 @@ impl PdfDocument {
     }
 
     /// Parse a single outline item and its children recursively.
-    fn parse_outline_item(&self, item_ref: crate::object::ObjectRef) -> Result<OutlineItem> {
+    fn parse_outline_item(&self, item_ref: crate::object::ObjectRef, pages: &PagePositions<'_>) -> Result<OutlineItem> {
         let item_obj = self.load_object(item_ref)?;
 
         // Extract title. `/Title` is a PDF text string (ISO 32000-1
@@ -120,7 +121,7 @@ impl PdfDocument {
             _ => "(No Title)".to_string(),
         };
 
-        let dest = self.parse_outline_destination(&item_obj)?;
+        let dest = self.parse_outline_destination(&item_obj, pages)?;
 
         let mut children = Vec::new();
         if let Some(dict) = item_obj.as_dict()
@@ -129,7 +130,7 @@ impl PdfDocument {
             let mut child_ref = Some(*first_child_ref);
 
             while let Some(c_ref) = child_ref {
-                if let Ok(child) = self.parse_outline_item(c_ref) {
+                if let Ok(child) = self.parse_outline_item(c_ref, pages) {
                     children.push(child);
                 }
 
@@ -148,14 +149,14 @@ impl PdfDocument {
     }
 
     /// Parse destination from an outline item.
-    fn parse_outline_destination(&self, item: &Object) -> Result<Option<Destination>> {
+    fn parse_outline_destination(&self, item: &Object, pages: &PagePositions<'_>) -> Result<Option<Destination>> {
         let dict = match item.as_dict() {
             Some(d) => d,
             None => return Ok(None),
         };
 
         if let Some(dest_obj) = dict.get("Dest") {
-            return self.resolve_destination(dest_obj);
+            return self.resolve_destination(dest_obj, pages);
         }
 
         let mut action = dict.get("A");
@@ -169,7 +170,7 @@ impl PdfDocument {
         if let Some(Object::Dictionary(action)) = action
             && let Some(dest_obj) = action.get("D")
         {
-            return self.resolve_destination(dest_obj);
+            return self.resolve_destination(dest_obj, pages);
         }
 
         Ok(None)
@@ -196,7 +197,7 @@ impl PdfDocument {
     /// # Ok::<(), xberg_native_pdf::error::Error>(())
     /// ```
     pub fn resolve_named_destination(&self, name: &str) -> Result<Option<usize>> {
-        self.resolve_named_destination_bytes(name.as_bytes())
+        self.resolve_named_destination_bytes(name.as_bytes(), &PagePositions::new(self))
     }
 
     /// Byte-based counterpart of [`resolve_named_destination`]. A
@@ -209,7 +210,7 @@ impl PdfDocument {
     /// valid UTF-8, `resolve_named_destination`'s lossy decode-then-
     /// re-encode mangles the key (e.g. the `FE FF` BOM becomes two
     /// U+FFFD replacement characters) and the lookup can never match. ~keep
-    fn resolve_named_destination_bytes(&self, name: &[u8]) -> Result<Option<usize>> {
+    fn resolve_named_destination_bytes(&self, name: &[u8], pages: &PagePositions<'_>) -> Result<Option<usize>> {
         let catalog = self.catalog()?;
         let Some(cat) = catalog.as_dict() else {
             return Ok(None);
@@ -220,14 +221,14 @@ impl PdfDocument {
         };
         // The found value is a dest array (or was already normalised
         // from a `<< /D [...] >>` wrapper). Reuse the array path. ~keep
-        match self.resolve_destination(&dest)? {
+        match self.resolve_destination(&dest, pages)? {
             Some(Destination::PageIndex(i)) => Ok(Some(i)),
             _ => Ok(None),
         }
     }
 
     /// Resolve a destination object to a Destination enum.
-    fn resolve_destination(&self, dest_obj: &Object) -> Result<Option<Destination>> {
+    fn resolve_destination(&self, dest_obj: &Object, pages: &PagePositions<'_>) -> Result<Option<Destination>> {
         match dest_obj {
             // Named destination — a byte string (`/Dest (name)`) or a
             // name object (`/Dest /name`). Resolve via the catalog
@@ -238,43 +239,61 @@ impl PdfDocument {
             // not a text string (ISO 32000-1 §7.9.6) — so a UTF-16BE-
             // with-BOM key (Adobe Distiller's default) still resolves;
             // only the *display* fallback goes through a lossy decode. ~keep
-            Object::String(name) => match self.resolve_named_destination_bytes(name)? {
+            Object::String(name) => match self.resolve_named_destination_bytes(name, pages)? {
                 Some(idx) => Ok(Some(Destination::PageIndex(idx))),
                 None => Ok(Some(Destination::Named(String::from_utf8_lossy(name).to_string()))),
             },
-            Object::Name(name) => match self.resolve_named_destination(name)? {
+            Object::Name(name) => match self.resolve_named_destination_bytes(name.as_bytes(), pages)? {
                 Some(idx) => Ok(Some(Destination::PageIndex(idx))),
                 None => Ok(Some(Destination::Named(name.clone()))),
             },
 
             Object::Array(arr) if !arr.is_empty() => match &arr[0] {
-                Object::Reference(page_ref) => {
-                    if let Ok(page_index) = self.find_page_index(*page_ref) {
-                        Ok(Some(Destination::PageIndex(page_index)))
-                    } else {
-                        Ok(None)
-                    }
-                }
+                Object::Reference(page_ref) => Ok(pages.of(*page_ref).map(Destination::PageIndex)),
                 _ => Ok(None),
             },
 
             Object::Reference(dest_ref) => {
                 let resolved = self.load_object(*dest_ref)?;
-                self.resolve_destination(&resolved)
+                self.resolve_destination(&resolved, pages)
             }
 
             _ => Ok(None),
         }
     }
 
-    /// Find the page index for a given page object reference.
-    fn find_page_index(&self, page_ref: crate::object::ObjectRef) -> Result<usize> {
-        // Single tree walk; otherwise per-call get_page_ref(i) is O(n) and the
-        // outer loop becomes O(n²) — outlines with many bookmarks turn into n³. ~keep
-        let refs = self.all_page_refs()?;
-        refs.iter()
-            .position(|r| *r == page_ref)
-            .ok_or_else(|| Error::InvalidPdf(format!("Page reference {:?} not found", page_ref)))
+}
+
+/// The page-tree position of each page object, from one walk of the page tree made on first use
+/// and kept for the outline being read: a walk per destination makes an outline cost its items
+/// times its pages. A page the tree lists twice keeps its first position, as a search through the
+/// list found it; a walk that fails leaves every page unresolved, as it failed for each one. ~keep
+struct PagePositions<'d> {
+    doc: &'d PdfDocument,
+    positions: std::cell::OnceCell<Option<std::collections::HashMap<crate::object::ObjectRef, usize>>>,
+}
+
+impl<'d> PagePositions<'d> {
+    fn new(doc: &'d PdfDocument) -> Self {
+        Self {
+            doc,
+            positions: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn of(&self, page_ref: crate::object::ObjectRef) -> Option<usize> {
+        self.positions
+            .get_or_init(|| {
+                let refs = self.doc.all_page_refs().ok()?;
+                let mut positions = std::collections::HashMap::with_capacity(refs.len());
+                for (index, page) in refs.into_iter().enumerate() {
+                    positions.entry(page).or_insert(index);
+                }
+                Some(positions)
+            })
+            .as_ref()?
+            .get(&page_ref)
+            .copied()
     }
 }
 
@@ -572,6 +591,76 @@ mod tests {
         )]));
         let cat = HashMap::from([("Names".to_string(), names)]);
         assert!(lookup_named_dest(&cat, b"x", &resolve, 0).is_none());
+    }
+
+    /// A PDF whose page tree lists page 3 twice (positions 0 and 2) and whose outline points at
+    /// pages directly, through a GoTo action, through a named destination, at a child, and at an
+    /// object that is not a page.
+    fn outline_pdf() -> Vec<u8> {
+        let objects: Vec<&[u8]> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R /Names << /Dests << /Names [(far) [5 0 R /Fit]] >> >> >>",
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R 3 0 R 5 0 R] /Count 4 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+            b"<< /Type /Outlines /First 7 0 R /Last 11 0 R /Count 5 >>",
+            b"<< /Title (one) /Parent 6 0 R /Next 8 0 R /Dest [3 0 R /Fit] /First 12 0 R /Last 12 0 R >>",
+            b"<< /Title (two) /Parent 6 0 R /Next 9 0 R /A << /S /GoTo /D [4 0 R /XYZ 0 0 0] >> >>",
+            b"<< /Title (three) /Parent 6 0 R /Next 10 0 R /Dest (far) >>",
+            b"<< /Title (four) /Parent 6 0 R /Next 11 0 R /Dest [1 0 R /Fit] >>",
+            b"<< /Title (five) /Parent 6 0 R /Dest (nowhere) >>",
+            b"<< /Title (child) /Parent 7 0 R /Dest [5 0 R /Fit] >>",
+        ];
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+        for offset in offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF", objects.len() + 1).as_bytes(),
+        );
+        pdf
+    }
+
+    /// Each outline destination is the first position of its page in the page tree, a named
+    /// destination resolves the same way, and the page tree is walked once for the whole outline.
+    #[test]
+    fn outline_destinations_are_first_page_positions_from_one_page_tree_walk() {
+        let doc = PdfDocument::from_bytes(outline_pdf()).expect("open");
+        crate::document::PAGE_TREE_WALKS.with(|walks| walks.set(0));
+        let outline = doc.get_outline().expect("outline").expect("some");
+        let walks = crate::document::PAGE_TREE_WALKS.with(std::cell::Cell::get);
+        eprintln!("page tree walks for the outline: {walks}");
+        let dest = |item: &OutlineItem| match &item.dest {
+            Some(Destination::PageIndex(index)) => format!("page {index}"),
+            Some(Destination::Named(name)) => format!("named {name}"),
+            None => "none".to_string(),
+        };
+        let got: Vec<(String, String)> = outline
+            .iter()
+            .flat_map(|item| std::iter::once(item).chain(item.children.iter()))
+            .map(|item| (item.title.clone(), dest(item)))
+            .collect();
+        let expected = [
+            ("one", "page 0"),
+            ("child", "page 3"),
+            ("two", "page 1"),
+            ("three", "page 3"),
+            ("four", "none"),
+            ("five", "named nowhere"),
+        ];
+        assert_eq!(
+            got,
+            expected.map(|(title, dest)| (title.to_string(), dest.to_string())).to_vec()
+        );
     }
 
     /// No /Dests and no /Names → cleanly None.

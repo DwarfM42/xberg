@@ -44,6 +44,12 @@ fn proof_clone(object: &Object, max_bytes: usize) -> Option<(Object, usize)> {
     Some((object.clone(), max_bytes - remaining))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times the page tree was walked for its page references, to bound a caller's work.
+    pub(crate) static PAGE_TREE_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl PdfDocument {
     /// Resolve an object whose copy or ordinary uncompressed read fits a proof work budget.
     /// Returns `None` for opaque recovery paths or work without a certified bound.
@@ -183,6 +189,8 @@ impl PdfDocument {
     /// the references straight from the array without loading each leaf.
     /// Only when the tree is multi-level do we recurse and load child nodes.
     pub(crate) fn all_page_refs(&self) -> Result<Vec<ObjectRef>> {
+        #[cfg(test)]
+        PAGE_TREE_WALKS.with(|walks| walks.set(walks.get() + 1));
         let catalog = self.catalog()?;
         let catalog_dict = catalog.as_dict().ok_or_else(|| Error::InvalidObjectType {
             expected: "Dictionary".to_string(),
