@@ -310,7 +310,7 @@ fn decode_stream_with_options_and_expected_size(
         if max_ratio > 0 && compressed_size > 0 && !matches_expected_size {
             let ratio = current.len() as u64 / compressed_size.max(1) as u64;
             if ratio > max_ratio as u64 {
-                return Err(Error::Decode(format!(
+                return Err(Error::DecompressionLimit(format!(
                     "Decompression bomb detected: ratio {}:1 exceeds limit {}:1 (compressed: {} bytes, decompressed: {} bytes)",
                     ratio,
                     max_ratio,
@@ -322,7 +322,7 @@ fn decode_stream_with_options_and_expected_size(
 
         // SECURITY: Check maximum decompressed size ~keep
         if max_size > 0 && current.len() > max_size {
-            return Err(Error::Decode(format!(
+            return Err(Error::DecompressionLimit(format!(
                 "Decompression bomb detected: decompressed size {} bytes exceeds limit {} bytes",
                 current.len(),
                 max_size

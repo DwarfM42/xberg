@@ -123,6 +123,10 @@ impl SkippedSheets {
             self.max_cells
         );
         crate::core::diagnostics::push_warning(warnings, "excel", message);
+        crate::core::diagnostics::record_omission_at(
+            crate::types::OmissionCause::WorksheetCellLimit,
+            super::sheet_scope(index),
+        );
         Some(super::empty_excel_sheet(name))
     }
 }

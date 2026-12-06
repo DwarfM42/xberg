@@ -63,6 +63,17 @@ pub enum WarningCategory {
     /// A `/JPXDecode` image dictionary's `/Width` or `/Height` disagreed with its codestream's
     /// `SIZ` marker segment; the codestream's size was used (GH#1900).
     JpxSizeMismatch,
+    /// A content stream stopped after the fixed run of consecutive parse errors with
+    /// input left unparsed.
+    ContentErrorLimit,
+    /// A path-only content stream (read for table detection) stopped at the operator cap.
+    GraphicsOperatorCapExceeded,
+    /// A Form XObject was not entered because of the nesting depth limit.
+    FormDepthLimit,
+    /// A Form XObject was not entered because of the per-page form decode limit.
+    FormWorkLimit,
+    /// Spatial table detection skipped a page with too many ruling edges.
+    TableEdgeLimit,
 }
 
 impl WarningCategory {
@@ -80,6 +91,11 @@ impl WarningCategory {
             Self::Layout => "layout",
             Self::GlyphDropped => "glyph_dropped",
             Self::JpxSizeMismatch => "jpx_size_mismatch",
+            Self::ContentErrorLimit => "content_error_limit",
+            Self::GraphicsOperatorCapExceeded => "graphics_operator_cap_exceeded",
+            Self::FormDepthLimit => "form_depth_limit",
+            Self::FormWorkLimit => "form_work_limit",
+            Self::TableEdgeLimit => "table_edge_limit",
         }
     }
 }
@@ -117,12 +133,57 @@ pub struct WarningSink {
 /// via `PdfDocument::push_structured_warning`.
 static GLOBAL_WARNING_SINK: Mutex<Vec<Warning>> = Mutex::new(Vec::new());
 
+std::thread_local! {
+    // Per-thread capture opened by `capture_warnings`; one entry per (category, page). ~keep
+    static CAPTURED: std::cell::RefCell<Option<std::collections::BTreeMap<(&'static str, Option<usize>), Warning>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Push a structured warning into the process-wide sink. Called by
 /// free-function log sites that can't access a `&PdfDocument`.
+///
+/// Inside [`capture_warnings`] on this thread a fixed-limit warning goes to that capture instead,
+/// so one document's limits are never attributed to another extraction.
 pub fn push_global_warning(warning: Warning) {
+    use WarningCategory as W;
+    let limit = matches!(
+        warning.category,
+        W::OperatorCapExceeded
+            | W::ContentErrorLimit
+            | W::GraphicsOperatorCapExceeded
+            | W::FormDepthLimit
+            | W::FormWorkLimit
+            | W::TableEdgeLimit
+    );
+    let captured = CAPTURED.with(|captured| match captured.borrow_mut().as_mut() {
+        Some(map) if limit => {
+            map.entry((warning.category.as_str(), warning.page)).or_insert_with(|| warning.clone());
+            true
+        }
+        _ => false,
+    });
+    if captured {
+        return;
+    }
     if let Ok(mut v) = GLOBAL_WARNING_SINK.lock() {
         v.push(warning);
     }
+}
+
+/// Run `f` and return the fixed-limit warnings it raised on this thread, one per
+/// (category, page), instead of sending them to the process-wide sink.
+pub fn capture_warnings<T>(f: impl FnOnce() -> T) -> (T, Vec<Warning>) {
+    struct Restore(Option<std::collections::BTreeMap<(&'static str, Option<usize>), Warning>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CAPTURED.with(|captured| *captured.borrow_mut() = self.0.take());
+        }
+    }
+    let restore = Restore(CAPTURED.with(|captured| captured.borrow_mut().replace(Default::default())));
+    let value = f();
+    let captured = CAPTURED.with(|captured| captured.borrow_mut().take()).unwrap_or_default();
+    drop(restore);
+    (value, captured.into_values().collect())
 }
 
 /// Drain the process-wide structured-warning sink, returning a snapshot
@@ -202,6 +263,21 @@ impl WarningSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captured_warnings_stay_with_their_extraction_and_record_unparsed_tails_only() {
+        let cap = |category| Warning { category, page: Some(2), message: String::new(), spec_section: None };
+        let ((), captured) = capture_warnings(|| {
+            push_global_warning(cap(WarningCategory::TableEdgeLimit));
+            push_global_warning(cap(WarningCategory::TableEdgeLimit));
+            // Whitespace and comments after the last operator leave nothing out.
+            assert!(crate::content::parser::parse_content_stream(b"0 0 m % tail\n  ").is_ok());
+        });
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].category, WarningCategory::TableEdgeLimit);
+        assert_eq!(captured[0].page, Some(2));
+        assert!(capture_warnings(|| ()).1.is_empty());
+    }
 
     #[test]
     fn sink_starts_empty() {

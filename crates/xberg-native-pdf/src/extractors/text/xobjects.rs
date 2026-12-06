@@ -139,12 +139,23 @@ impl<'doc> TextExtractor<'doc> {
     }
 
     pub(super) fn process_xobject(&mut self, name: &str) -> Result<()> {
+        // A form not entered because of a fixed limit is recorded; whether it held text is unknown.
+        let limit = |category| {
+            crate::extractors::warnings::push_global_warning(crate::extractors::warnings::Warning {
+                category,
+                page: None,
+                message: "Form XObject not entered: fixed form limit reached".to_string(),
+                spec_section: None,
+            })
+        };
         if self.xobject_depth >= Self::MAX_XOBJECT_DEPTH {
             self.xobject_subtree_depth = None;
+            limit(crate::extractors::warnings::WarningCategory::FormDepthLimit);
             return Ok(());
         }
         if self.xobject_decode_count >= Self::MAX_XOBJECT_DECODES {
             self.xobject_subtree_depth = None;
+            limit(crate::extractors::warnings::WarningCategory::FormWorkLimit);
             return Ok(());
         }
 

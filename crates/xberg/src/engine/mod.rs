@@ -121,13 +121,16 @@ impl Engine {
     /// shared multi-thread runtime: blocking PDF work runs in place, page passes stay sequential and the
     /// global Rayon pool is not built, so the call starts no thread and an error keeps its typed source.
     /// A URI input or a multi-thread runtime is refused before any extraction work.
+    ///
+    /// Also returns the typed omissions of this extraction (fixed limits and unreadable parts
+    /// met at a known place), collected on this thread only, in canonical order.
     #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
     pub fn extract_bytes_inline(
         &self,
         runtime: &tokio::runtime::Runtime,
         input: ExtractInput,
         config: &ExtractionConfig,
-    ) -> Result<ExtractionResult> {
+    ) -> Result<(ExtractionResult, Vec<crate::types::ExtractionOmission>)> {
         if input.kind != crate::core::config::ExtractInputKind::Bytes
             || runtime.handle().runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread
         {
@@ -135,7 +138,13 @@ impl Engine {
                 "inline extraction accepts one bytes input on a current-thread runtime".to_string(),
             ));
         }
-        crate::core::runtime::with_inline(|| runtime.block_on(self.extract_on_current_stack(input, config)))
+        let run = || runtime.block_on(self.extract_on_current_stack(input, config));
+        let ((result, native), mut omissions) =
+            crate::core::diagnostics::collect_omissions(|| crate::core::runtime::with_inline(|| native_pdf_omissions(run)));
+        omissions.extend(native);
+        omissions.sort_unstable();
+        omissions.dedup();
+        result.map(|result| (result, omissions))
     }
 
     /// The body of [`Engine::extract`], polled on the caller's stack.
@@ -479,6 +488,43 @@ where
     future
 }
 
+/// Run `f` capturing the native PDF parser's free-function warnings on this thread, and return the
+/// limit-caused omissions among them. Other warning categories carry no omission and are dropped.
+#[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
+fn native_pdf_omissions<T>(f: impl FnOnce() -> T) -> (T, Vec<crate::types::ExtractionOmission>) {
+    #[cfg(feature = "pdf")]
+    {
+        use crate::types::{ExtractionOmission, OmissionCause as C, OmissionScope as S};
+        use xberg_native_pdf::extractors::warnings::WarningCategory as W;
+        let (value, warnings) = xberg_native_pdf::extractors::warnings::capture_warnings(f);
+        let omissions = warnings
+            .into_iter()
+            .filter_map(|warning| {
+                let cause = match warning.category {
+                    W::OperatorCapExceeded => C::PdfOperatorLimit,
+                    W::ContentErrorLimit => C::PdfContentErrorLimit,
+                    W::FormDepthLimit => C::PdfFormDepthLimit,
+                    W::FormWorkLimit => C::PdfFormWorkLimit,
+                    W::GraphicsOperatorCapExceeded => C::PdfGraphicsOperatorLimit,
+                    W::TableEdgeLimit => C::PdfTableEdgeLimit,
+                    _ => return None,
+                };
+                // Native pages are 0-based; omission places are numbered from 1.
+                let scope = match warning.page.and_then(|page| u32::try_from(page).ok()?.checked_add(1)) {
+                    Some(page) => S::Page(page),
+                    None => S::Unknown,
+                };
+                Some(ExtractionOmission { cause, scope })
+            })
+            .collect();
+        (value, omissions)
+    }
+    #[cfg(not(feature = "pdf"))]
+    {
+        (f(), Vec::new())
+    }
+}
+
 #[cfg(all(test, feature = "tokio-runtime"))]
 mod tests {
     use std::sync::Mutex;
@@ -497,10 +543,13 @@ mod tests {
         let text = || ExtractInput::from_bytes(b"inline words".to_vec(), "text/plain", None);
         let current = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let multi = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
-        let refused = |result: Result<ExtractionResult>| matches!(result, Err(crate::XbergError::Validation { .. }));
+        let refused = |result: Result<(ExtractionResult, Vec<crate::types::ExtractionOmission>)>| {
+            matches!(result, Err(crate::XbergError::Validation { .. }))
+        };
         assert!(refused(engine.extract_bytes_inline(&multi, text(), &config)));
         assert!(refused(engine.extract_bytes_inline(&current, ExtractInput::from_uri("a.txt"), &config)));
-        let result = engine.extract_bytes_inline(&current, text(), &config).unwrap();
+        let (result, omissions) = engine.extract_bytes_inline(&current, text(), &config).unwrap();
+        assert!(omissions.is_empty());
         assert_eq!(result.results.len(), 1);
         assert!(result.errors.is_empty());
         assert!(!crate::core::runtime::inline(), "the inline mark ends with the call");

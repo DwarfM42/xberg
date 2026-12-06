@@ -125,7 +125,15 @@ impl<R: Read + Seek> PptxContainer<R> {
             Ok(file) => {
                 let mut contents = Vec::new();
                 // IO errors must bubble up - file read issues need user reports ~keep
-                file.take(MAX_PPTX_MEMBER_SIZE).read_to_end(&mut contents)?;
+                // One byte past the cap proves the member is larger, instead of returning its prefix.
+                file.take(MAX_PPTX_MEMBER_SIZE + 1).read_to_end(&mut contents)?;
+                if contents.len() as u64 > MAX_PPTX_MEMBER_SIZE {
+                    return Err(crate::extractors::security::SecurityError::ContentTooLarge {
+                        size: contents.len(),
+                        max: MAX_PPTX_MEMBER_SIZE as usize,
+                    }
+                    .into());
+                }
                 Ok(contents)
             }
             Err(zip::result::ZipError::FileNotFound) => {
@@ -220,9 +228,16 @@ impl<R: Read + Seek> SlideIterator<R> {
             let slide_number = (self.current_index + 1) as u32;
             self.current_index += 1;
 
+            let slide_scope = crate::types::OmissionScope::Slide(slide_number);
             let xml_data = match self.container.read_file(&slide_path) {
                 Ok(data) => data,
                 Err(e) => {
+                    let cause = if e.failure_cause() == crate::error::FailureCause::SizeLimit {
+                        crate::types::OmissionCause::SlideMemberLimit
+                    } else {
+                        crate::types::OmissionCause::SlideUnreadable
+                    };
+                    crate::core::diagnostics::record_omission_at(cause, slide_scope);
                     push_warning(
                         warnings,
                         "pptx",
@@ -241,6 +256,7 @@ impl<R: Read + Seek> SlideIterator<R> {
             let mut slide = match Slide::from_xml(slide_number, &xml_data, rels_data.as_deref()) {
                 Ok(slide) => slide,
                 Err(e) => {
+                    crate::core::diagnostics::record_omission_at(crate::types::OmissionCause::SlideUnreadable, slide_scope);
                     push_warning(
                         warnings,
                         "pptx",

@@ -536,6 +536,56 @@ pub struct ProcessingWarning {
     pub message: Cow<'static, str>,
 }
 
+/// Why an inline extraction left part of a document unread: a fixed limit or an unreadable
+/// part met at a known place. Rust-only, reported by [`crate::Engine::extract_bytes_inline`]. ~keep
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum OmissionCause {
+    /// A PDF text content stream stopped at the operator limit with input left unparsed.
+    PdfOperatorLimit,
+    /// A PDF text content stream stopped after the fixed run of consecutive parse errors.
+    PdfContentErrorLimit,
+    /// A PDF Form XObject was not entered: nesting depth limit.
+    PdfFormDepthLimit,
+    /// A PDF Form XObject was not entered: per-page form decode limit.
+    PdfFormWorkLimit,
+    /// A PDF graphics (path) stream stopped at the operator limit; only table detection read it.
+    PdfGraphicsOperatorLimit,
+    /// Spatial table detection was skipped on a page with too many ruling edges.
+    PdfTableEdgeLimit,
+    /// A worksheet did not fit the configured table-cell limit and was left empty.
+    WorksheetCellLimit,
+    /// A sparse worksheet's output was cut to the fixed displayed rows and columns.
+    WorksheetOutputLimit,
+    /// A worksheet declaring far more rows than it holds was left empty.
+    WorksheetDimensionLimit,
+    /// A worksheet could not be read and was left out; the cause is not typed.
+    WorksheetUnreadable,
+    /// A slide part exceeded the fixed member size and was left out.
+    SlideMemberLimit,
+    /// A slide part could not be read or parsed and was left out; the cause is not typed.
+    SlideUnreadable,
+}
+
+/// Where an omission sits, numbered from 1 in the order the extractor met it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OmissionScope {
+    /// The place was not known where the limit was met.
+    Unknown,
+    Page(u32),
+    Sheet(u32),
+    Slide(u32),
+}
+
+/// One typed omission of an inline extraction. ~keep
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ExtractionOmission {
+    pub cause: OmissionCause,
+    pub scope: OmissionScope,
+}
+
 /// Token usage and cost data for a single LLM call made during extraction.
 ///
 /// Populated when VLM OCR, structured extraction, or LLM-based embeddings

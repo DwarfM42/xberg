@@ -81,17 +81,51 @@ const MAX_CONSECUTIVE_ERRORS: usize = 1024;
 /// (which may have been overridden via `set_max_ops_per_stream`). PDF
 /// Spec Annex C documents implementation limits; the cap exists to
 /// bound parser cost on adversarial inputs.
+///
+/// `rest` is the input the stream did not parse: reaching the cap on the last operator,
+/// with only whitespace or comments after it, leaves nothing out and records nothing.
 #[inline]
-fn push_operator_cap_warning() {
+fn push_operator_cap_warning(rest: &[u8], category: crate::extractors::warnings::WarningCategory) {
+    if !has_unparsed_content(rest) {
+        return;
+    }
     let cap = effective_max_operators();
     let msg = format!("Content stream exceeded {cap} operators, truncating");
     tracing::warn!(count = cap, "content stream exceeded operator cap; truncating");
     crate::extractors::warnings::push_global_warning(crate::extractors::warnings::Warning {
-        category: crate::extractors::warnings::WarningCategory::OperatorCapExceeded,
+        category,
         page: None,
         message: msg,
         spec_section: Some("Annex C"),
     });
+}
+
+/// Record that a content stream was abandoned after `MAX_CONSECUTIVE_ERRORS` with `rest` unparsed.
+fn push_error_limit_warning(rest: &[u8]) {
+    if !has_unparsed_content(rest) {
+        return;
+    }
+    crate::extractors::warnings::push_global_warning(crate::extractors::warnings::Warning {
+        category: crate::extractors::warnings::WarningCategory::ContentErrorLimit,
+        page: None,
+        message: format!("Content stream abandoned after {MAX_CONSECUTIVE_ERRORS} consecutive parse errors"),
+        spec_section: None,
+    });
+}
+
+/// True when `rest` holds anything but whitespace and comments.
+fn has_unparsed_content(mut rest: &[u8]) -> bool {
+    loop {
+        match rest.first() {
+            None => return false,
+            Some(b) if b.is_ascii_whitespace() || *b == 0 => rest = &rest[1..],
+            Some(b'%') => {
+                let end = rest.iter().position(|b| matches!(b, b'\n' | b'\r')).unwrap_or(rest.len());
+                rest = &rest[end..];
+            }
+            Some(_) => return true,
+        }
+    }
 }
 
 /// Parse a content stream into a sequence of operators.
@@ -123,7 +157,7 @@ pub fn parse_content_stream(data: &[u8]) -> Result<Vec<Operator>> {
                 consecutive_errors = 0;
 
                 if operators.len() >= effective_max_operators() {
-                    push_operator_cap_warning();
+                    push_operator_cap_warning(input, crate::extractors::warnings::WarningCategory::OperatorCapExceeded);
                     break;
                 }
             }
@@ -135,6 +169,7 @@ pub fn parse_content_stream(data: &[u8]) -> Result<Vec<Operator>> {
                         bytes = input.len(),
                         "content stream had too many consecutive parse errors; bailing out"
                     );
+                    push_error_limit_warning(input);
                     break;
                 }
                 // If we can't parse, skip the problematic byte and continue
@@ -216,7 +251,7 @@ pub fn parse_content_stream_paths_only(data: &[u8]) -> Result<Vec<Operator>> {
             break;
         }
         if operators.len() >= effective_max_operators() {
-            push_operator_cap_warning();
+            push_operator_cap_warning(&data[i..], crate::extractors::warnings::WarningCategory::GraphicsOperatorCapExceeded);
             break;
         }
 
@@ -429,6 +464,9 @@ pub fn parse_content_stream_paths_only(data: &[u8]) -> Result<Vec<Operator>> {
                         bytes = len - i,
                         "content stream had too many consecutive parse errors; bailing out"
                     );
+                    if has_unparsed_content(&data[i..]) {
+                        push_operator_cap_warning(&data[i..], crate::extractors::warnings::WarningCategory::GraphicsOperatorCapExceeded);
+                    }
                     break;
                 }
             }
@@ -503,7 +541,7 @@ pub fn parse_content_stream_text_only(data: &[u8]) -> Result<Vec<Operator>> {
         }
 
         if operators.len() >= effective_max_operators() {
-            push_operator_cap_warning();
+            push_operator_cap_warning(input, crate::extractors::warnings::WarningCategory::OperatorCapExceeded);
             break;
         }
 
@@ -1730,7 +1768,7 @@ where
         }
 
         if op_count >= effective_max_operators() {
-            push_operator_cap_warning();
+            push_operator_cap_warning(input, crate::extractors::warnings::WarningCategory::OperatorCapExceeded);
             break;
         }
 
@@ -1754,6 +1792,7 @@ where
                             bytes = input.len(),
                             "content stream had too many consecutive parse errors; bailing out"
                         );
+                        push_error_limit_warning(input);
                         break;
                     }
                     if input.len() > 1 {
@@ -1892,6 +1931,7 @@ where
                 bytes = remaining.len(),
                 "content stream had too many consecutive parse errors; bailing out"
             );
+            push_error_limit_warning(remaining);
             Ok(false)
         }
     }
@@ -1944,6 +1984,7 @@ where
         }
 
         if op_count >= effective_max_operators() {
+            push_operator_cap_warning(input, crate::extractors::warnings::WarningCategory::OperatorCapExceeded);
             break;
         }
 
@@ -1961,6 +2002,7 @@ where
                 Err(()) => {
                     consecutive_errors += 1;
                     if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
+                        push_error_limit_warning(input);
                         break;
                     }
                     if input.len() > 1 {
@@ -2094,7 +2136,10 @@ where
             *input = rest;
             Ok(true)
         }
-        ScanResult::TooManyErrors { .. } => Ok(false),
+        ScanResult::TooManyErrors { remaining } => {
+            push_error_limit_warning(remaining);
+            Ok(false)
+        }
     }
 }
 
@@ -4509,6 +4554,19 @@ fn scan_graphics_region<'a>(data: &'a [u8], consecutive_errors: &mut usize) -> S
 #[allow(deprecated)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cut_stream_leaves_content_out_only_when_unparsed_operators_remain() {
+        assert!(!has_unparsed_content(b""));
+        assert!(!has_unparsed_content(b" \r\n\t% comment only\n%x"));
+        assert!(has_unparsed_content(b"  % note\n(Hidden) Tj"));
+        let ((), captured) = crate::extractors::warnings::capture_warnings(|| {
+            push_error_limit_warning(b"\n% trailing comment");
+            push_error_limit_warning(b"BT (x) Tj ET");
+        });
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].category, crate::extractors::warnings::WarningCategory::ContentErrorLimit);
+    }
 
     #[test]
     fn test_parse_simple_text() {

@@ -131,10 +131,17 @@ fn process_xlsx_workbook<RS: Read + Seek>(
             sheets.push(sheet);
             continue;
         }
-        match process_xlsx_sheet_safe(&mut workbook, name, warnings) {
+        let processed = crate::core::diagnostics::with_omission_scope(sheet_scope(index), || {
+            process_xlsx_sheet_safe(&mut workbook, name, warnings)
+        });
+        match processed {
             Ok(sheet) => sheets.push(sheet),
             Err(e) => {
                 tracing::warn!("Failed to process sheet '{}': {}", name, e);
+                crate::core::diagnostics::record_omission_at(
+                    crate::types::OmissionCause::WorksheetUnreadable,
+                    sheet_scope(index),
+                );
                 push_warning(
                     warnings,
                     "excel",
@@ -381,6 +388,7 @@ fn note_sparse_sheet_truncation(
     if total_rows <= display_rows && total_cols <= display_cols {
         return;
     }
+    crate::core::diagnostics::record_omission(crate::types::OmissionCause::WorksheetOutputLimit);
 
     write!(
         markdown,
@@ -540,9 +548,15 @@ where
             continue;
         }
         match workbook.worksheet_range(name) {
-            Ok(range) => sheets.push(process_sheet(name, &range, warnings)),
+            Ok(range) => sheets.push(crate::core::diagnostics::with_omission_scope(sheet_scope(index), || {
+                process_sheet(name, &range, warnings)
+            })),
             Err(e) => {
                 tracing::warn!("Failed to read worksheet range '{}': {}", name, e);
+                crate::core::diagnostics::record_omission_at(
+                    crate::types::OmissionCause::WorksheetUnreadable,
+                    sheet_scope(index),
+                );
                 push_warning(
                     warnings,
                     "excel",
@@ -557,6 +571,14 @@ where
     }
 
     (sheets, extra_metadata)
+}
+
+/// The omission place of the sheet at workbook position `index`.
+pub(super) fn sheet_scope(index: usize) -> crate::types::OmissionScope {
+    u32::try_from(index)
+        .ok()
+        .and_then(|index| index.checked_add(1))
+        .map_or(crate::types::OmissionScope::Unknown, crate::types::OmissionScope::Sheet)
 }
 
 #[inline]
@@ -616,6 +638,7 @@ fn skip_if_extreme_sparse_dimensions(
         return None;
     }
 
+    crate::core::diagnostics::record_omission(crate::types::OmissionCause::WorksheetDimensionLimit);
     let result_capacity = 100 + sheet_name.len();
     let mut result = String::with_capacity(result_capacity);
     write!(

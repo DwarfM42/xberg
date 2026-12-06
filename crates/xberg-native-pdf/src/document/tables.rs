@@ -684,6 +684,12 @@ impl PdfDocument {
                 table_paths.len(),
                 MAX_TABLE_EDGES
             );
+            crate::extractors::warnings::push_global_warning(crate::extractors::warnings::Warning {
+                category: crate::extractors::warnings::WarningCategory::TableEdgeLimit,
+                page: Some(page_index),
+                message: format!("Spatial table detection skipped: more than {MAX_TABLE_EDGES} ruling edges"),
+                spec_section: None,
+            });
             return Vec::new();
         }
 

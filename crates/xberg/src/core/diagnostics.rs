@@ -169,9 +169,79 @@ pub(crate) fn dedup_extend_warnings(accumulated: &mut Vec<ProcessingWarning>, ne
     }
 }
 
+std::thread_local! {
+    // Typed omissions of the inline extraction running on this thread, and the place
+    // (sheet/slide) the extractor is in; `None` outside an inline extraction.
+    static OMISSIONS: std::cell::RefCell<Option<std::collections::BTreeSet<crate::types::ExtractionOmission>>> =
+        const { std::cell::RefCell::new(None) };
+    static OMISSION_SCOPE: std::cell::Cell<crate::types::OmissionScope> =
+        const { std::cell::Cell::new(crate::types::OmissionScope::Unknown) };
+}
+
+/// Record that `cause` left part of the document unread at the current place (see
+/// [`with_omission_scope`]). Kept only inside [`collect_omissions`]; one entry per cause and place.
+pub(crate) fn record_omission(cause: crate::types::OmissionCause) {
+    let scope = OMISSION_SCOPE.with(std::cell::Cell::get);
+    record_omission_at(cause, scope);
+}
+
+/// [`record_omission`] at an explicit place.
+pub(crate) fn record_omission_at(cause: crate::types::OmissionCause, scope: crate::types::OmissionScope) {
+    OMISSIONS.with(|set| {
+        if let Some(set) = set.borrow_mut().as_mut() {
+            set.insert(crate::types::ExtractionOmission { cause, scope });
+        }
+    });
+}
+
+/// Run `f` with `scope` as the place of omissions it records.
+pub(crate) fn with_omission_scope<T>(scope: crate::types::OmissionScope, f: impl FnOnce() -> T) -> T {
+    struct Restore(crate::types::OmissionScope);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OMISSION_SCOPE.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(OMISSION_SCOPE.with(|cell| cell.replace(scope)));
+    f()
+}
+
+/// Run `f` and return the omissions recorded on this thread while it ran, in canonical order.
+pub(crate) fn collect_omissions<T>(f: impl FnOnce() -> T) -> (T, Vec<crate::types::ExtractionOmission>) {
+    struct Restore(Option<std::collections::BTreeSet<crate::types::ExtractionOmission>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OMISSIONS.with(|set| *set.borrow_mut() = self.0.take());
+        }
+    }
+    let restore = Restore(OMISSIONS.with(|set| set.borrow_mut().replace(Default::default())));
+    let value = f();
+    let collected = OMISSIONS.with(|set| set.borrow_mut().take()).unwrap_or_default();
+    drop(restore);
+    (value, collected.into_iter().collect())
+}
+
 #[cfg(test)]
 mod convention_tests {
     use super::*;
+
+    #[test]
+    fn omissions_are_kept_once_per_cause_and_place_only_while_collected() {
+        use crate::types::{ExtractionOmission, OmissionCause as C, OmissionScope as S};
+        record_omission(C::SlideUnreadable);
+        let ((), seen) = collect_omissions(|| {
+            with_omission_scope(S::Sheet(2), || {
+                record_omission(C::WorksheetOutputLimit);
+                record_omission(C::WorksheetOutputLimit);
+            });
+            record_omission(C::PdfOperatorLimit);
+        });
+        assert_eq!(seen, vec![
+            ExtractionOmission { cause: C::PdfOperatorLimit, scope: S::Unknown },
+            ExtractionOmission { cause: C::WorksheetOutputLimit, scope: S::Sheet(2) },
+        ]);
+        assert!(collect_omissions(|| ()).1.is_empty());
+    }
 
     #[test]
     fn should_collapse_repeated_push_warning_for_same_source_and_message() {
