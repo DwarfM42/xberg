@@ -352,6 +352,109 @@ impl XbergError {
     error_constructor!(transcription, Transcription);
 }
 
+/// A blocking extraction task that returned no result: it panicked or its join was cancelled.
+///
+/// Carried as the typed source of [`XbergError::Parsing`], so a caller can tell a task panic from a
+/// document failure without reading the message. Rust-only. ~keep
+#[derive(Debug, Error)]
+#[cfg_attr(alef, alef(skip))]
+#[error("{context}: {}", if *.panicked { "task panicked" } else { "task was cancelled" })]
+pub struct TaskJoinError {
+    context: &'static str,
+    panicked: bool,
+}
+
+impl TaskJoinError {
+    /// The [`XbergError::Parsing`] for a failed join; the message keeps the join error's text.
+    #[cfg(feature = "tokio-runtime")]
+    pub(crate) fn parsing(context: &'static str, error: tokio::task::JoinError) -> XbergError {
+        XbergError::Parsing {
+            message: format!("{context}: {error}"),
+            source: Some(Box::new(Self {
+                context,
+                panicked: error.is_panic(),
+            })),
+        }
+    }
+}
+
+/// The cause of an extraction failure, read only from typed sources in its `source()` chain.
+///
+/// Messages, variant names and numeric codes are never read, so a failure whose root is not one of the
+/// typed sources below is [`FailureCause::Unknown`]. PDF syntax causes assume the in-memory bytes input
+/// the native open receives. Rust-only. ~keep
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(alef, alef(skip))]
+pub enum FailureCause {
+    /// The document violates its format's syntax.
+    Malformed,
+    /// The document is encrypted and no supplied password opened it.
+    PasswordRequired,
+    /// The document uses a feature or version the extractor does not support.
+    Unsupported,
+    /// A fixed per-document size, count, depth or decompression limit was reached.
+    SizeLimit,
+    /// The fixed per-document iteration limit was reached.
+    WorkLimit,
+    /// A blocking extraction task panicked.
+    TaskPanicked,
+    /// No typed source shows where the failure came from.
+    Unknown,
+}
+
+impl XbergError {
+    /// Classify this error from the first typed source in its chain that names a cause. ~keep
+    pub fn failure_cause(&self) -> FailureCause {
+        let mut next = std::error::Error::source(self);
+        while let Some(error) = next {
+            if let Some(cause) = typed_cause(error) {
+                return cause;
+            }
+            next = error.source();
+        }
+        FailureCause::Unknown
+    }
+}
+
+fn typed_cause(error: &(dyn std::error::Error + 'static)) -> Option<FailureCause> {
+    use crate::extractors::security::SecurityError;
+    if let Some(error) = error.downcast_ref::<SecurityError>() {
+        return Some(match error {
+            SecurityError::TooManyIterations { .. } => FailureCause::WorkLimit,
+            // The reader's own cause was discarded into a string, so its origin is unknown.
+            SecurityError::UnreadableEntry { .. } => FailureCause::Unknown,
+            _ => FailureCause::SizeLimit,
+        });
+    }
+    if let Some(error) = error.downcast_ref::<TaskJoinError>() {
+        return Some(if error.panicked {
+            FailureCause::TaskPanicked
+        } else {
+            FailureCause::Unknown
+        });
+    }
+    #[cfg(feature = "pdf")]
+    if let Some(error) = error.downcast_ref::<xberg_native_pdf::Error>() {
+        use xberg_native_pdf::Error as Native;
+        return Some(match error {
+            Native::InvalidHeader(_)
+            | Native::InvalidXref
+            | Native::ParseError { .. }
+            | Native::InvalidObjectType { .. }
+            | Native::UnexpectedEof
+            | Native::InvalidPdf(_)
+            | Native::CircularReference(_) => FailureCause::Malformed,
+            Native::EncryptedPdf => FailureCause::PasswordRequired,
+            Native::UnsupportedVersion(_) | Native::Unsupported(_) | Native::UnsupportedFilter(_) => {
+                FailureCause::Unsupported
+            }
+            Native::RecursionLimitExceeded(_) | Native::DecompressionLimit(_) => FailureCause::SizeLimit,
+            _ => FailureCause::Unknown,
+        });
+    }
+    None
+}
+
 /// HTTP status category for [`XbergError`], used to select the REST API response status.
 ///
 /// This is not part of the public API: it exists solely so `api::error::ApiError`'s
@@ -513,6 +616,45 @@ impl XbergError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn caused_by(source: impl std::error::Error + Send + Sync + 'static) -> FailureCause {
+        XbergError::Parsing { message: "m".into(), source: Some(Box::new(source)) }.failure_cause()
+    }
+
+    #[test]
+    fn failure_cause_reads_only_typed_sources() {
+        use crate::extractors::security::SecurityError;
+        assert_eq!(XbergError::from(SecurityError::TooManyPages { count: 2, max: 1 }).failure_cause(), FailureCause::SizeLimit);
+        assert_eq!(XbergError::from(SecurityError::TooManyIterations { count: 2, max: 1 }).failure_cause(), FailureCause::WorkLimit);
+        let unreadable = SecurityError::UnreadableEntry { index: 0, reason: "r".into() };
+        assert_eq!(XbergError::from(unreadable).failure_cause(), FailureCause::Unknown);
+        assert_eq!(caused_by(TaskJoinError { context: "t", panicked: true }), FailureCause::TaskPanicked);
+        assert_eq!(caused_by(TaskJoinError { context: "t", panicked: false }), FailureCause::Unknown);
+        // The same words without a typed source, or an untyped source, name no cause.
+        assert_eq!(XbergError::parsing("Security violation: too many pages").failure_cause(), FailureCause::Unknown);
+        assert_eq!(XbergError::Other("encrypted".into()).failure_cause(), FailureCause::Unknown);
+        assert_eq!(caused_by(std::io::Error::other("x")), FailureCause::Unknown);
+    }
+
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn failure_cause_keeps_native_pdf_roots_apart() {
+        use xberg_native_pdf::Error as Native;
+        assert_eq!(caused_by(Native::InvalidXref), FailureCause::Malformed);
+        assert_eq!(caused_by(Native::EncryptedPdf), FailureCause::PasswordRequired);
+        assert_eq!(caused_by(Native::UnsupportedFilter("x".into())), FailureCause::Unsupported);
+        assert_eq!(caused_by(Native::DecompressionLimit("x".into())), FailureCause::SizeLimit);
+        // A corrupt stream is not a limit, and a message-only decode error proves nothing.
+        assert_eq!(caused_by(Native::Decode("x".into())), FailureCause::Unknown);
+    }
+
+    #[cfg(feature = "tokio-runtime")]
+    #[test]
+    fn a_panicked_join_is_a_typed_task_panic() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let join = runtime.block_on(async { tokio::spawn(async { panic!("join fixture") }).await }).unwrap_err();
+        assert_eq!(TaskJoinError::parsing("t", join).failure_cause(), FailureCause::TaskPanicked);
+    }
 
     #[test]
     fn test_io_error_from() {

@@ -78,6 +78,12 @@ pub enum Error {
     #[error("Stream decoding error: {0}")]
     Decode(String),
 
+    /// Decoded stream output reached the fixed decompression limit. Kept apart from
+    /// [`Error::Decode`] so a caller can tell a limit from a corrupt stream; the message
+    /// is the same text `Decode` carried for this case.
+    #[error("Stream decoding error: {0}")]
+    DecompressionLimit(String),
+
     /// Encoding error (e.g., image encoding)
     #[error("Encoding error: {0}")]
     Encode(String),
@@ -146,6 +152,7 @@ impl Error {
             Self::Unsupported(_) => "unsupported",
             Self::InvalidPdf(_) => "invalid_pdf",
             Self::Decode(_) => "decode_error",
+            Self::DecompressionLimit(_) => "decompression_limit",
             Self::Encode(_) => "encode_error",
             Self::UnsupportedFilter(_) => "unsupported_filter",
             Self::Font(_) => "font_error",

@@ -114,6 +114,30 @@ impl Engine {
         result
     }
 
+    /// Extract one bytes input entirely on the calling thread. Rust-only. ~keep
+    ///
+    /// `runtime` must be a current-thread runtime that the caller built on a thread with the stack the
+    /// extraction needs (the shared runtime uses 16 MiB). Unlike [`Engine::extract`] this never hops to the
+    /// shared multi-thread runtime: blocking PDF work runs in place, page passes stay sequential and the
+    /// global Rayon pool is not built, so the call starts no thread and an error keeps its typed source.
+    /// A URI input or a multi-thread runtime is refused before any extraction work.
+    #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
+    pub fn extract_bytes_inline(
+        &self,
+        runtime: &tokio::runtime::Runtime,
+        input: ExtractInput,
+        config: &ExtractionConfig,
+    ) -> Result<ExtractionResult> {
+        if input.kind != crate::core::config::ExtractInputKind::Bytes
+            || runtime.handle().runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread
+        {
+            return Err(crate::XbergError::validation(
+                "inline extraction accepts one bytes input on a current-thread runtime".to_string(),
+            ));
+        }
+        crate::core::runtime::with_inline(|| runtime.block_on(self.extract_on_current_stack(input, config)))
+    }
+
     /// The body of [`Engine::extract`], polled on the caller's stack.
     ///
     /// Callers that already run on the 16 MiB runtime, or that scope a task-local around the call, use this
@@ -464,6 +488,23 @@ mod tests {
     use super::*;
     use crate::types::ExtractedDocument;
     use seams::ProgressEvent;
+
+    #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
+    #[test]
+    fn inline_extraction_takes_one_bytes_input_on_a_current_thread_runtime() {
+        let engine = Engine::new_default();
+        let config = ExtractionConfig::default();
+        let text = || ExtractInput::from_bytes(b"inline words".to_vec(), "text/plain", None);
+        let current = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let multi = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let refused = |result: Result<ExtractionResult>| matches!(result, Err(crate::XbergError::Validation { .. }));
+        assert!(refused(engine.extract_bytes_inline(&multi, text(), &config)));
+        assert!(refused(engine.extract_bytes_inline(&current, ExtractInput::from_uri("a.txt"), &config)));
+        let result = engine.extract_bytes_inline(&current, text(), &config).unwrap();
+        assert_eq!(result.results.len(), 1);
+        assert!(result.errors.is_empty());
+        assert!(!crate::core::runtime::inline(), "the inline mark ends with the call");
+    }
 
     #[test]
     fn default_engine_disables_the_engine_cache_seam() {

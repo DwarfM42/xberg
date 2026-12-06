@@ -448,7 +448,10 @@ pub(super) async fn initialize_processor_cache_for_async_pipeline() -> Result<Pr
     }
     #[cfg(test)]
     run_before_blocking_cache_initialization_hook();
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+    // An inline extraction starts no thread: it initializes the cache in place. ~keep
+    let Ok(runtime) = tokio::runtime::Handle::try_current().map_err(drop).and_then(|runtime| {
+        if crate::core::runtime::inline() { Err(()) } else { Ok(runtime) }
+    }) else {
         return initialize_processor_stages();
     };
     runtime

@@ -973,7 +973,10 @@ pub(in crate::core::extractor) async fn extract_bytes_with_extractor_and_layout_
     let config = config.normalized();
     let config = config.as_ref();
 
-    crate::core::config::concurrency::init_thread_pools(config.concurrency.as_ref());
+    // An inline extraction runs every page pass sequentially, so it builds no global pool. ~keep
+    if !crate::core::runtime::inline() {
+        crate::core::config::concurrency::init_thread_pools(config.concurrency.as_ref());
+    }
 
     crate::extractors::ensure_initialized()?;
 

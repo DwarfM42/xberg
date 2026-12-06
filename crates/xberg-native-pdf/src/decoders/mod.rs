@@ -84,7 +84,7 @@ pub(crate) fn default_max_decompressed_size() -> usize {
 /// decoder can never build more than one unit past the cap (GH#1764). ~keep
 pub(crate) fn check_output_cap(filter_name: &str, output_len: usize, max_output_bytes: usize) -> Result<()> {
     if max_output_bytes > 0 && output_len > max_output_bytes {
-        return Err(Error::Decode(format!(
+        return Err(Error::DecompressionLimit(format!(
             "{filter_name}: output size {output_len} bytes exceeds the {max_output_bytes} byte \
              safety limit; stream may be a decompression bomb"
         )));

@@ -174,7 +174,7 @@ impl InternalDocumentExtractor for PagesExtractor {
                     parse_pages(&content_owned, &limits)
                 })
                 .await
-                .map_err(|e| crate::error::XbergError::parsing(format!("Pages extraction task failed: {e}")))??
+                .map_err(|e| crate::error::TaskJoinError::parsing("Pages extraction task failed", e))??
             } else {
                 let limits = config.security_limits.clone().unwrap_or_default();
                 parse_pages(content, &limits)?

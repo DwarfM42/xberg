@@ -351,6 +351,10 @@ where
     #[cfg(not(target_arch = "wasm32"))]
     {
         use rayon::prelude::*;
+        // An inline extraction stays on its own thread; the result is positional either way. ~keep
+        if crate::core::runtime::inline() {
+            return (0..page_count).map(page_work).collect();
+        }
         (0..page_count).into_par_iter().map(page_work).collect()
     }
     #[cfg(target_arch = "wasm32")]

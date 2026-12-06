@@ -431,9 +431,13 @@ where
     F: FnOnce() -> Result<T> + Send + 'static,
     T: Send + 'static,
 {
+    // An inline extraction is already on its own compute thread. ~keep
+    if crate::core::runtime::inline() {
+        return work();
+    }
     tokio::task::spawn_blocking(work)
         .await
-        .map_err(|error| crate::XbergError::Other(format!("native PDF extraction task failed: {error}")))?
+        .map_err(|error| crate::error::TaskJoinError::parsing("native PDF extraction task failed", error))?
 }
 
 #[cfg(all(feature = "pdf", any(not(feature = "tokio-runtime"), target_arch = "wasm32")))]

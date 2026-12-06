@@ -81,16 +81,24 @@ impl NativeDocument {
     /// the document is encrypted and none work, an error is returned rather than
     /// silently yielding empty text.
     pub(crate) fn open_bytes_with_passwords(bytes: &[u8], passwords: &[String]) -> Result<Self> {
+        // The native error stays the typed source so a caller can tell syntax, limits and passwords apart.
         let doc = xberg_native_pdf::PdfDocument::from_bytes(bytes.to_vec()).map_err(|e| XbergError::Parsing {
             message: format!("xberg_native_pdf: failed to load bytes: {e}"),
-            source: None,
+            source: Some(Box::new(e)),
         })?;
+        let authenticate = |password: &[u8]| {
+            doc.authenticate(password).map_err(|e| XbergError::Parsing {
+                message: format!("xberg_native_pdf: failed to authenticate: {e}"),
+                source: Some(Box::new(e)),
+            })
+        };
 
-        let opened = doc.authenticate(b"").unwrap_or(false);
+        // A failed authentication attempt is an error, not a wrong password.
+        let opened = authenticate(b"")?;
         if !opened {
             let mut authenticated = false;
             for password in passwords {
-                if doc.authenticate(password.as_bytes()).unwrap_or(false) {
+                if authenticate(password.as_bytes())? {
                     authenticated = true;
                     break;
                 }
@@ -102,7 +110,7 @@ impl NativeDocument {
                     } else {
                         "PDF is encrypted and none of the supplied passwords authenticated".to_string()
                     },
-                    source: None,
+                    source: Some(Box::new(xberg_native_pdf::Error::EncryptedPdf)),
                 });
             }
         }

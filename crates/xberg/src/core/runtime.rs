@@ -15,6 +15,29 @@
 #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
 use once_cell::sync::OnceCell;
 
+std::thread_local! {
+    static INLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// True while this thread runs [`crate::Engine::extract_bytes_inline`]. Blocking work then runs in place and
+/// page passes stay sequential, so the extraction starts no thread and builds no global pool. ~keep
+pub(crate) fn inline() -> bool {
+    INLINE.with(std::cell::Cell::get)
+}
+
+/// Run `f` with [`inline`] set on this thread, restoring the previous value even when `f` unwinds.
+#[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
+pub(crate) fn with_inline<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            INLINE.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(INLINE.with(|cell| cell.replace(true)));
+    f()
+}
+
 /// The shared runtime. Initialized on first use and intentionally never dropped
 /// (it lives for the remainder of the process), so it can never trigger the
 /// "drop a runtime in a blocking context" panic.

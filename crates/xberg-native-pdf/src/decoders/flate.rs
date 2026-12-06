@@ -110,7 +110,7 @@ fn looks_like_real_stream(output: &[u8]) -> bool {
 #[inline]
 fn check_limit(output: &[u8], limit: u64) -> Result<()> {
     if output.len() as u64 >= limit {
-        return Err(Error::Decode(format!(
+        return Err(Error::DecompressionLimit(format!(
             "FlateDecode output reached the {} MB safety limit; \
              stream may be a flate bomb or an unusually large image",
             limit / (1024 * 1024)
@@ -445,6 +445,13 @@ mod tests {
     use flate2::Compression;
     use flate2::write::ZlibEncoder;
     use std::io::Write;
+
+    #[test]
+    fn reaching_the_output_limit_is_a_typed_limit_not_a_corrupt_stream() {
+        assert!(check_limit(&[0; 3], 4).is_ok());
+        assert!(matches!(check_limit(&[0; 4], 4), Err(Error::DecompressionLimit(_))));
+        assert!(matches!(crate::decoders::check_output_cap("FlateDecode", 5, 4), Err(Error::DecompressionLimit(_))));
+    }
 
     // When a strategy's partial recovery emits garbage (valid-looking
     // deflate bits that decode to pseudo-random bytes on a misaligned input),

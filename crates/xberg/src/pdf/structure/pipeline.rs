@@ -4298,11 +4298,19 @@ fn build_document_structure_with_native(
         ));
     }
 
+    // An inline extraction takes the same per-page work in the same page order on its own thread. ~keep
     #[cfg(not(target_arch = "wasm32"))]
-    let mut all_page_paragraphs: Vec<Vec<PdfParagraph>> = page_inputs
-        .into_par_iter()
-        .map(|input| process_single_page(input, &heading_map, doc_body_font_size, &witnesses))
-        .collect();
+    let mut all_page_paragraphs: Vec<Vec<PdfParagraph>> = if crate::core::runtime::inline() {
+        page_inputs
+            .into_iter()
+            .map(|input| process_single_page(input, &heading_map, doc_body_font_size, &witnesses))
+            .collect()
+    } else {
+        page_inputs
+            .into_par_iter()
+            .map(|input| process_single_page(input, &heading_map, doc_body_font_size, &witnesses))
+            .collect()
+    };
     #[cfg(target_arch = "wasm32")]
     let mut all_page_paragraphs: Vec<Vec<PdfParagraph>> = page_inputs
         .into_iter()
